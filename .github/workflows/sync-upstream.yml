@@ -63,8 +63,10 @@ jobs:
               echo "已同步：$message"
               ;;
             none)
-              if printf '%s' "$message" | grep -Eiq 'up.?to.?date|already'; then
-                echo "fork/main 已与上游一致，无需更新。"
+              # fork 领先于上游（例如包含本 workflow 的提交）时，API 也返回
+              # merge_type=none，并提示 "This branch is not behind the upstream"。
+              if printf '%s' "$message" | grep -Eiq 'up.?to.?date|already|not behind'; then
+                echo "fork/main 没有落后于上游，无需更新。"
               else
                 echo "::error::同步未完成：$message"
                 exit 1
