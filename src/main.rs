@@ -6,6 +6,7 @@ mod gacha;
 mod hoyolab;
 mod paths;
 mod ui;
+mod update;
 mod win;
 
 use gpui_kit::component::{Theme, ThemeMode, TitleBar};
