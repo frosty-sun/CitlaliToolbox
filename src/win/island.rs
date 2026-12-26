@@ -1,4 +1,4 @@
-//! UnlockerIsland 的共享内存环境结构，字段布局与 C# 版 `IslandEnvironment` 保持一致。
+//! CitlaliIsland（同级独立项目）的共享内存环境结构，字段布局与插件侧 `IslandEnvironment` 保持一致。
 
 use crate::config::LaunchSettings;
 use crate::win::system::{foreground_process_id, SharedMapping};
@@ -50,9 +50,10 @@ pub struct IslandEnvironment {
     pub fast_skip_talk: i32,
     pub redirect_catherine: i32,
     pub legacy_paimon_menu: i32,
+    pub artifact_lock_hotkey: i32,
 }
 
-const _: () = assert!(std::mem::size_of::<IslandEnvironment>() == 140);
+const _: () = assert!(std::mem::size_of::<IslandEnvironment>() == 144);
 
 impl IslandEnvironment {
     pub fn init(settings: &LaunchSettings, is_oversea: bool) -> Self {
@@ -111,6 +112,7 @@ impl IslandEnvironment {
         self.fast_skip_talk = settings.fast_skip_talk as i32;
         self.redirect_catherine = settings.redirect_catherine as i32;
         self.legacy_paimon_menu = settings.legacy_paimon_menu as i32;
+        self.artifact_lock_hotkey = settings.artifact_lock_hotkey;
 
         self.resin_000106_allowed = settings.resin_original as i32;
         self.resin_000201_allowed = settings.resin_primogem as i32;
