@@ -393,6 +393,7 @@ pub struct AppView {
     autopickup_input1: Entity<InputState>,
     autopickup_input2: Entity<InputState>,
     autopickup_input3: Entity<InputState>,
+    root_focus: FocusHandle,
     hotkey_focus: FocusHandle,
     recording_hotkey: bool,
     sign_info: Option<SignInfoUi>,
@@ -438,6 +439,7 @@ impl AppView {
                 .placeholder("黑名单预设 3：要排除的物品名，用空格分隔")
                 .default_value(config.launch.autopickup_blacklist3.clone())
         });
+        let root_focus = cx.focus_handle();
         let hotkey_focus = cx.focus_handle();
 
         let mut metadata_notice = String::new();
@@ -480,6 +482,7 @@ impl AppView {
             autopickup_input1,
             autopickup_input2,
             autopickup_input3,
+            root_focus,
             hotkey_focus,
             recording_hotkey: false,
             sign_info: None,
@@ -602,6 +605,11 @@ impl AppView {
 
     fn save_config(&mut self) {
         game::set_live_settings(&self.config.launch);
+        if let Err(error) =
+            game::sync_autopickup_config_if_running(&self.data_dir(), &self.config.launch)
+        {
+            self.notice = format!("同步自动拾取配置失败: {error}");
+        }
         if let Err(error) = self.config.save() {
             self.notice = format!("保存配置失败: {error}");
         }
@@ -2210,6 +2218,7 @@ impl Render for AppView {
         };
 
         v_flex()
+            .track_focus(&self.root_focus)
             .size_full()
             .relative()
             .overflow_hidden()

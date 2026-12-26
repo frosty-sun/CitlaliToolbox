@@ -778,11 +778,37 @@ PresetNames3 = {preset3}\n",
         preset2 = clean_line(&settings.autopickup_blacklist2),
         preset3 = clean_line(&settings.autopickup_blacklist3),
     );
-    fs::write(dir.join("config.ini"), &content)
-        .with_context(|| format!("写入 {} 失败", dir.join("config.ini").display()))?;
-    fs::write(dir.join("Autopickup.ini"), &content)
-        .with_context(|| format!("写入 {} 失败", dir.join("Autopickup.ini").display()))?;
+    write_text_atomic(&dir.join("config.ini"), &content)?;
+    write_text_atomic(&dir.join("Autopickup.ini"), &content)?;
     Ok(())
+}
+
+/// 先写同目录临时文件，再原子替换目标文件，避免插件热重载时读到半截 INI。
+fn write_text_atomic(path: &Path, content: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("创建 {} 失败", parent.display()))?;
+    }
+    let tmp = path.with_extension("ini.tmp");
+    let _ = fs::remove_file(&tmp);
+    fs::write(&tmp, content).with_context(|| format!("写入 {} 失败", tmp.display()))?;
+    if let Err(error) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error).with_context(|| format!("替换 {} 失败", path.display()));
+    }
+    Ok(())
+}
+
+/// 游戏运行期间把自动拾取设置同步给插件。插件每约 1 秒重读同目录 INI；
+/// 游戏未运行时不需要写，下次启动游戏前仍会按原流程生成配置。
+pub fn sync_autopickup_config_if_running(data_dir: &Path, settings: &LaunchSettings) -> Result<()> {
+    if !is_running() {
+        return Ok(());
+    }
+    let dir = data_dir
+        .join("Repository")
+        .join("Snap.ContentDelivery")
+        .join("Autopickup");
+    write_autopickup_config(&dir, settings)
 }
 
 /// 按面板设置生成「显示全队技能CD」插件读取的配置文件。
@@ -1370,6 +1396,13 @@ mod tests {
         assert!(text.contains("[Option_7]\nName = 黑名单预设(1/2/3)\nType = Int\nValue = 2"));
         assert!(text.contains("PresetNames2 = 异界生命核 混沌炉心"));
         assert!(root.join("Autopickup.ini").is_file());
+
+        // 游戏运行中热同步会反复覆盖现有 INI，确认原子替换能生效。
+        settings.autopickup_blacklist2 = "混沌炉心".to_owned();
+        write_autopickup_config(&root, &settings).unwrap();
+        let text = std::fs::read_to_string(root.join("Autopickup.ini")).unwrap();
+        assert!(text.contains("PresetNames2 = 混沌炉心"));
+        assert!(!text.contains("异界生命核 混沌炉心"));
 
         let _ = std::fs::remove_dir_all(&root);
     }
