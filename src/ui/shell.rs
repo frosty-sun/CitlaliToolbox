@@ -1,0 +1,253 @@
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use super::theme::{gradient, Palette};
+use super::widgets::*;
+use super::{AppView, Page};
+
+impl AppView {
+    pub(super) fn render_sidebar(&self, view: &Entity<AppView>, p: Palette) -> Div {
+        let nav = |label: &'static str,
+                   target: Page,
+                   active: bool,
+                   id: &'static str,
+                   icon_name: IconName|
+         -> AnyElement {
+            let view = view.clone();
+            h_flex()
+                .id(id)
+                .relative()
+                .w_full()
+                .items_center()
+                .gap(px(10.))
+                .px(px(12.))
+                .py(px(10.))
+                .rounded(px(12.))
+                .cursor_pointer()
+                .when(active, |el| {
+                    el.bg(p.accent_soft)
+                        .border_1()
+                        .border_color(p.border_strong)
+                        .font_weight(FontWeight::SEMIBOLD)
+                })
+                .when(!active, |el| el.text_color(p.muted))
+                .hover(move |style| {
+                    if active {
+                        style
+                    } else {
+                        style.bg(p.card_hover).text_color(p.text)
+                    }
+                })
+                .on_click(move |_, _, cx| {
+                    view.update(cx, |this, cx| {
+                        if target == Page::Gacha {
+                            this.enter_gacha(cx);
+                        } else {
+                            this.page = target;
+                        }
+                        cx.notify();
+                    });
+                })
+                .child(icon(
+                    icon_name,
+                    17.,
+                    if active { p.accent_bright } else { p.muted },
+                ))
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .text_color(if active { p.text } else { p.muted })
+                        .child(label),
+                )
+                .when(active, |el| {
+                    el.child(div().flex_1())
+                        .child(div().size(px(6.)).rounded(px(999.)).bg(p.accent))
+                })
+                .into_any_element()
+        };
+
+        let view_theme = view.clone();
+        let dark = self.config.theme != "light";
+        let running = self.launch.game_status.running;
+        let status_text = if running {
+            "游戏运行中".to_owned()
+        } else {
+            "游戏未运行".to_owned()
+        };
+
+        v_flex()
+            .w(px(212.))
+            .h_full()
+            .bg(p.sidebar)
+            .border_r_1()
+            .border_color(p.border)
+            .p(px(12.))
+            .gap(px(4.))
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(6.))
+                    .pt(px(8.))
+                    .pb(px(14.))
+                    .child(
+                        h_flex()
+                            .size(px(38.))
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(12.))
+                            .bg(gradient(135., p.accent, p.pink))
+                            .shadow(vec![BoxShadow::new(px(0.), px(6.), p.shadow.into())
+                                .blur_radius(px(16.))])
+                            .child(icon(IconName::Sparkles, 20., p.on_accent)),
+                    )
+                    .child(
+                        v_flex()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .text_size(px(17.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.text)
+                                    .child("茜特拉莉"),
+                            )
+                            .child(div().text_size(px(11.)).text_color(p.muted).child("工具箱")),
+                    ),
+            )
+            .child(
+                div()
+                    .px(px(10.))
+                    .pb(px(6.))
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.faint)
+                    .child("导航"),
+            )
+            .child(nav(
+                "启动游戏",
+                Page::Launch,
+                self.page == Page::Launch,
+                "nav-launch",
+                IconName::Gamepad2,
+            ))
+            .child(nav(
+                "祈愿记录",
+                Page::Gacha,
+                self.page == Page::Gacha,
+                "nav-gacha",
+                IconName::ScrollText,
+            ))
+            .child(nav(
+                "设置",
+                Page::Settings,
+                self.page == Page::Settings,
+                "nav-settings",
+                IconName::Settings,
+            ))
+            .child(div().flex_1())
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(px(6.))
+                    .p(px(12.))
+                    .mb(px(8.))
+                    .rounded(px(14.))
+                    .bg(p.card)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().size(px(7.)).rounded(px(999.)).bg(if running {
+                                p.green
+                            } else {
+                                p.faint
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(if running { p.text } else { p.muted })
+                                    .child(status_text),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(if self.elevated { p.faint } else { p.danger })
+                            .child(if !self.elevated {
+                                "需要管理员权限"
+                            } else if self.config.launch.island_enabled {
+                                "游戏增强已开启"
+                            } else if self.config.launch.autopickup_enabled
+                                || self.config.launch.skill_cd_enabled
+                            {
+                                "游戏插件已开启"
+                            } else {
+                                "游戏增强未开启"
+                            }),
+                    ),
+            )
+            .child(
+                Button::new("theme-toggle")
+                    .label(if dark {
+                        "切换到浅色"
+                    } else {
+                        "切换到深色"
+                    })
+                    .icon(if dark { IconName::Sun } else { IconName::Moon })
+                    .ghost()
+                    .w_full()
+                    .on_click(move |_, window, cx| {
+                        view_theme.update(cx, |this, cx| this.toggle_theme(window, cx));
+                    }),
+            )
+            .child(
+                div()
+                    .px(px(8.))
+                    .pt(px(4.))
+                    .text_size(px(11.))
+                    .text_color(p.faint)
+                    .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+            )
+    }
+
+    pub(super) fn render_status_bar(&self, p: Palette) -> Div {
+        let has_notice = !self.notice.is_empty();
+        h_flex()
+            .w_full()
+            .px(px(22.))
+            .py(px(9.))
+            .gap(px(8.))
+            .items_center()
+            .bg(p.sidebar)
+            .border_t_1()
+            .border_color(p.border)
+            .child(div().size(px(6.)).rounded(px(999.)).bg(if has_notice {
+                p.accent2
+            } else {
+                p.green
+            }))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(if has_notice { p.text } else { p.muted })
+                    .child(if has_notice {
+                        self.notice.clone()
+                    } else {
+                        "就绪".to_owned()
+                    }),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(p.faint)
+                    .child("设置更改会自动保存"),
+            )
+    }
+}

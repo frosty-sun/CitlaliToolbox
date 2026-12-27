@@ -156,7 +156,7 @@ ISCC.exe installer.iss
 assets/                  运行时资源（辅助程序、插件、元数据、图标、应用清单）
 src/
   main.rs                应用入口与窗口初始化
-  ui.rs                  GPUI 界面（启动游戏 / 祈愿记录 / 设置）
+  ui/                    GPUI 界面：壳层 + 启动 / 祈愿 / 账号 / 签到 / 设置模块
   config.rs              本地配置模型与读写
   paths.rs               数据目录与运行时资源投递
   assets.rs              内置资源
