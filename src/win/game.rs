@@ -696,95 +696,6 @@ fn backup_config(data_dir: &Path, game_dir: &Path, is_oversea: bool) {
     let _ = fs::copy(source, cache.join(name));
 }
 
-/// 按面板设置生成自动拾取插件读取的配置文件（config.ini / Autopickup.ini）。
-fn write_autopickup_config(dir: &Path, settings: &LaunchSettings) -> Result<()> {
-    fn bool_value(value: bool) -> &'static str {
-        if value {
-            "1"
-        } else {
-            "0"
-        }
-    }
-    fn clean_line(text: &str) -> String {
-        text.chars()
-            .map(|ch| if ch == '\r' || ch == '\n' { ' ' } else { ch })
-            .collect::<String>()
-            .trim()
-            .to_owned()
-    }
-    let preset = settings.autopickup_preset.clamp(1, 3);
-    let content = format!(
-        "[General]\n\
-Name = Autopickup\n\
-Description = 自动拾取名单中的物品\n\
-Developer = 花生\n\
-File = Autopickup.dll\n\
-Version = {version}\n\
-GameVersion = 7.3\n\
-\n\
-[Option_1]\n\
-Name = 总开关\n\
-Type = Bool\n\
-Value = {master}\n\
-\n\
-[Option_2]\n\
-Name = 1星掉落物\n\
-Type = Bool\n\
-Value = {star1}\n\
-\n\
-[Option_3]\n\
-Name = 2星掉落物\n\
-Type = Bool\n\
-Value = {star2}\n\
-\n\
-[Option_4]\n\
-Name = 3星掉落物\n\
-Type = Bool\n\
-Value = {star3}\n\
-\n\
-[Option_5]\n\
-Name = 4星掉落物\n\
-Type = Bool\n\
-Value = {star4}\n\
-\n\
-[Option_6]\n\
-Name = 圣遗物\n\
-Type = Bool\n\
-Value = {artifact}\n\
-\n\
-[Option_7]\n\
-Name = 黑名单预设(1/2/3)\n\
-Type = Int\n\
-Value = {preset}\n\
-\n\
-[Option_8]\n\
-Name = 采集物品\n\
-Type = Bool\n\
-Value = {collectible}\n\
-\n\
-PresetNames1 = {preset1}\n\
-PresetNames2 = {preset2}\n\
-PresetNames3 = {preset3}\n",
-        version = assets::AUTOPICKUP_VERSION,
-        master = bool_value(settings.autopickup_enabled),
-        star1 = bool_value(settings.autopickup_star1),
-        star2 = bool_value(settings.autopickup_star2),
-        star3 = bool_value(settings.autopickup_star3),
-        star4 = bool_value(settings.autopickup_star4),
-        artifact = bool_value(settings.autopickup_artifact),
-        collectible = bool_value(settings.autopickup_collectible),
-        preset = preset,
-        preset1 = clean_line(&settings.autopickup_blacklist1),
-        preset2 = clean_line(&settings.autopickup_blacklist2),
-        preset3 = clean_line(&settings.autopickup_blacklist3),
-    );
-    fs::write(dir.join("config.ini"), &content)
-        .with_context(|| format!("写入 {} 失败", dir.join("config.ini").display()))?;
-    fs::write(dir.join("Autopickup.ini"), &content)
-        .with_context(|| format!("写入 {} 失败", dir.join("Autopickup.ini").display()))?;
-    Ok(())
-}
-
 /// 按面板设置生成「显示全队技能CD」插件读取的配置文件。
 fn write_display_cd_config(dir: &Path, settings: &LaunchSettings) -> Result<()> {
     fn bool_value(value: bool) -> &'static str {
@@ -911,8 +822,7 @@ pub fn launch_game(
         ensure_channel_sdk(data_dir, &info.game_dir, scheme)?;
         apply_scheme_config(&info.game_dir, scheme)?;
     }
-    let (helper_path, _, autopickup_path, display_cd_path) =
-        paths::deliver_content(data_dir)?;
+    let (helper_path, _, display_cd_path) = paths::deliver_content(data_dir)?;
     backup_config(data_dir, &info.game_dir, info.is_oversea);
 
     let args = build_command_line(settings, auth_ticket);
@@ -945,7 +855,7 @@ pub fn launch_game(
             return Ok(pid);
         }
 
-        let island_dll = if settings.island_enabled {
+        let island_dll = if settings.island_enabled || settings.autopickup_enabled {
             Some(resolve_island_dll(data_dir, &info)?)
         } else {
             None
@@ -971,18 +881,6 @@ pub fn launch_game(
             let island_dll_w = island_dll.to_string_lossy().into_owned();
             client.load_library("Island", &island_dll_w)?;
             shared = Some(island_shared);
-        }
-
-        if settings.autopickup_enabled {
-            let autopickup_dir = autopickup_path
-                .parent()
-                .ok_or_else(|| anyhow!("无效的自动拾取插件路径"))?;
-            write_autopickup_config(autopickup_dir, settings)
-                .context("写入自动拾取插件配置失败")?;
-            let autopickup_w = autopickup_path.to_string_lossy().into_owned();
-            client
-                .load_library("Autopickup::Autopickup.dll", &autopickup_w)
-                .context("加载自动拾取插件失败")?;
         }
 
         if settings.skill_cd_enabled {
@@ -1350,39 +1248,18 @@ mod tests {
     }
 
     #[test]
-    fn writes_autopickup_plugin_config() {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("citlali-autopickup-{nanos}"));
-        std::fs::create_dir_all(&root).unwrap();
-        let mut settings = LaunchSettings::default();
-        settings.autopickup_enabled = true;
-        settings.autopickup_star1 = false;
-        settings.autopickup_preset = 2;
-        settings.autopickup_blacklist2 = "异界生命核 混沌炉心".to_owned();
-        write_autopickup_config(&root, &settings).unwrap();
-
-        let text = std::fs::read_to_string(root.join("config.ini")).unwrap();
-        assert!(text.contains("Value = 1\n\n[Option_2]"));
-        assert!(text.contains("[Option_2]\nName = 1星掉落物\nType = Bool\nValue = 0"));
-        assert!(text.contains("[Option_7]\nName = 黑名单预设(1/2/3)\nType = Int\nValue = 2"));
-        assert!(text.contains("PresetNames2 = 异界生命核 混沌炉心"));
-        assert!(root.join("Autopickup.ini").is_file());
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn island_environment_layout_and_values() {
-        assert_eq!(std::mem::size_of::<IslandEnvironment>(), 144);
+        assert_eq!(std::mem::size_of::<IslandEnvironment>(), 1896);
         let mut settings = LaunchSettings::default();
         settings.island_enabled = true;
         settings.target_fov = 60.0;
         settings.target_fps = 120;
         settings.background_fps_enabled = true;
         settings.background_fps = 15;
+        settings.autopickup_enabled = true;
+        settings.autopickup_star1 = false;
+        settings.autopickup_preset = 2;
+        settings.autopickup_blacklist2 = "异界生命核 混沌炉心".to_owned();
         let env = IslandEnvironment::init(&settings, false);
         assert_eq!(env.is_oversea, 0);
         assert_eq!(env.enable_set_field_of_view, 1);
@@ -1391,5 +1268,15 @@ mod tests {
         // game_process_id == 0 时不进入后台帧率判断
         assert_eq!(env.target_frame_rate, 120);
         assert_eq!(env.resin_000106_allowed, 1);
+        assert_eq!(env.enable_enhancements, 1);
+        assert_eq!(env.autopickup_enabled, 1);
+        assert_eq!(env.autopickup_star1, 0);
+        assert_eq!(env.autopickup_preset, 2);
+        let blacklist = &env.autopickup_blacklist2.0;
+        let end = blacklist.iter().position(|byte| *byte == 0).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&blacklist[..end]).unwrap(),
+            "异界生命核 混沌炉心"
+        );
     }
 }

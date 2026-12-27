@@ -207,7 +207,7 @@ pub struct LaunchSettings {
     pub bettergi_enabled: bool,
     /// BetterGI 可执行文件路径；为空时通过 bettergi://start 启动
     pub bettergi_path: String,
-    /// 启用自动拾取插件（来自芙芙启动器插件商店，作者：花生）
+    /// 启用自动拾取
     pub autopickup_enabled: bool,
     pub autopickup_star1: bool,
     pub autopickup_star2: bool,

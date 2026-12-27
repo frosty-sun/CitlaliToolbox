@@ -4,7 +4,8 @@ use crate::config::LaunchSettings;
 use crate::win::system::{foreground_process_id, SharedMapping};
 
 pub const ISLAND_SHM_NAME: &str = "4F3E8543-40F7-4808-82DC-21E48A6037A7";
-pub const ISLAND_SHM_SIZE: usize = 1024;
+pub const ISLAND_SHM_SIZE: usize = 4096;
+pub const AUTOPICKUP_BLACKLIST_BYTES: usize = 512;
 
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
@@ -14,6 +15,18 @@ pub struct IslandEnvironmentView {
     pub last_error: u32,
     pub uid: u32,
 }
+
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct FixedArray<T, const N: usize>(pub [T; N]);
+
+impl<T: Copy + Default, const N: usize> Default for FixedArray<T, N> {
+    fn default() -> Self {
+        Self([T::default(); N])
+    }
+}
+
+pub type FixedUtf8<const N: usize> = FixedArray<u8, N>;
 
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
@@ -51,9 +64,42 @@ pub struct IslandEnvironment {
     pub redirect_catherine: i32,
     pub legacy_paimon_menu: i32,
     pub artifact_lock_hotkey: i32,
+
+    // 与插件侧 SharedConfig 的 OffsetTable（45 × DWORD，宿主默认留空）对齐。
+    pub offsets: FixedArray<u32, 45>,
+
+    pub enable_enhancements: i32,
+    pub autopickup_enabled: i32,
+    pub autopickup_star1: i32,
+    pub autopickup_star2: i32,
+    pub autopickup_star3: i32,
+    pub autopickup_star4: i32,
+    pub autopickup_artifact: i32,
+    pub autopickup_collectible: i32,
+    pub autopickup_preset: i32,
+    pub autopickup_blacklist1: FixedUtf8<AUTOPICKUP_BLACKLIST_BYTES>,
+    pub autopickup_blacklist2: FixedUtf8<AUTOPICKUP_BLACKLIST_BYTES>,
+    pub autopickup_blacklist3: FixedUtf8<AUTOPICKUP_BLACKLIST_BYTES>,
 }
 
-const _: () = assert!(std::mem::size_of::<IslandEnvironment>() == 144);
+const _: () = assert!(std::mem::size_of::<IslandEnvironment>() == 1896);
+
+fn write_fixed_utf8(dest: &mut [u8], value: &str) {
+    if dest.is_empty() {
+        return;
+    }
+    let bytes = value.as_bytes();
+    let mut end = bytes.len().min(dest.len() - 1);
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    let unchanged = dest[..end] == bytes[..end] && dest[end..].iter().all(|byte| *byte == 0);
+    if unchanged {
+        return;
+    }
+    dest.fill(0);
+    dest[..end].copy_from_slice(&bytes[..end]);
+}
 
 impl IslandEnvironment {
     pub fn init(settings: &LaunchSettings, is_oversea: bool) -> Self {
@@ -119,6 +165,19 @@ impl IslandEnvironment {
         self.resin_107009_allowed = settings.resin_fragile as i32;
         self.resin_107012_allowed = settings.resin_transient as i32;
         self.resin_220007_allowed = settings.resin_condensed as i32;
+
+        self.enable_enhancements = settings.island_enabled as i32;
+        self.autopickup_enabled = settings.autopickup_enabled as i32;
+        self.autopickup_star1 = settings.autopickup_star1 as i32;
+        self.autopickup_star2 = settings.autopickup_star2 as i32;
+        self.autopickup_star3 = settings.autopickup_star3 as i32;
+        self.autopickup_star4 = settings.autopickup_star4 as i32;
+        self.autopickup_artifact = settings.autopickup_artifact as i32;
+        self.autopickup_collectible = settings.autopickup_collectible as i32;
+        self.autopickup_preset = settings.autopickup_preset.clamp(1, 3);
+        write_fixed_utf8(&mut self.autopickup_blacklist1.0, &settings.autopickup_blacklist1);
+        write_fixed_utf8(&mut self.autopickup_blacklist2.0, &settings.autopickup_blacklist2);
+        write_fixed_utf8(&mut self.autopickup_blacklist3.0, &settings.autopickup_blacklist3);
     }
 }
 

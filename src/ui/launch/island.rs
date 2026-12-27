@@ -577,8 +577,7 @@ impl AppView {
                             .items_center()
                             .gap(px(6.))
                             .flex_wrap()
-                            .child(title("自动拾取", p))
-                            .child(chip("第三方 · 花生", p.chip_bg, p.muted)),
+                            .child(title("自动拾取", p)),
                     )
                     .child(compact_switch(
                         "autopickup-enabled",
@@ -680,7 +679,7 @@ impl AppView {
                         div()
                             .text_size(px(10.5))
                             .text_color(p.faint)
-                            .child("物品名用空格分隔，留空不拦截；第三方插件，风险自负"),
+                            .child("物品名用空格分隔，留空不拦截"),
                     ),
             );
 
