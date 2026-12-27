@@ -4,18 +4,20 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::theme::{gradient, Palette};
+use super::theme::{gradient, with_alpha, Palette};
 use super::widgets::*;
 use super::{AppView, Page};
 
 impl AppView {
     pub(super) fn render_sidebar(&self, view: &Entity<AppView>, p: Palette) -> Div {
-        let nav = |label: &'static str,
-                   target: Page,
-                   active: bool,
-                   id: &'static str,
-                   icon_name: IconName|
-         -> AnyElement {
+        let collapsed = self.config.sidebar_collapsed;
+        let transparent = self.page == Page::Home;
+        let nav = move |label: &'static str,
+                        target: Page,
+                        active: bool,
+                        id: &'static str,
+                        icon_name: IconName|
+              -> AnyElement {
             let view = view.clone();
             h_flex()
                 .id(id)
@@ -23,15 +25,23 @@ impl AppView {
                 .w_full()
                 .items_center()
                 .gap(px(10.))
-                .px(px(12.))
-                .py(px(10.))
+                .when(collapsed, |el| el.justify_center().px(px(0.)).py(px(11.)))
+                .when(!collapsed, |el| el.px(px(12.)).py(px(10.)))
                 .rounded(px(12.))
                 .cursor_pointer()
                 .when(active, |el| {
-                    el.bg(p.accent_soft)
-                        .border_1()
-                        .border_color(p.border_strong)
-                        .font_weight(FontWeight::SEMIBOLD)
+                    el.bg(if transparent {
+                        with_alpha(p.accent_soft, 0.72)
+                    } else {
+                        p.accent_soft
+                    })
+                    .border_1()
+                    .border_color(if transparent {
+                        with_alpha(p.border_strong, 0.72)
+                    } else {
+                        p.border_strong
+                    })
+                    .font_weight(FontWeight::SEMIBOLD)
                 })
                 .when(!active, |el| el.text_color(p.muted))
                 .hover(move |style| {
@@ -43,8 +53,12 @@ impl AppView {
                 })
                 .on_click(move |_, _, cx| {
                     view.update(cx, |this, cx| {
-                        if target == Page::Gacha {
+                        if target == Page::Home {
+                            this.enter_home(cx);
+                        } else if target == Page::Gacha {
                             this.enter_gacha(cx);
+                        } else if target == Page::DailyNote {
+                            this.enter_daily_note(cx);
                         } else {
                             this.page = target;
                         }
@@ -53,16 +67,18 @@ impl AppView {
                 })
                 .child(icon(
                     icon_name,
-                    17.,
+                    if collapsed { 18. } else { 17. },
                     if active { p.accent_bright } else { p.muted },
                 ))
-                .child(
-                    div()
-                        .text_size(px(14.))
-                        .text_color(if active { p.text } else { p.muted })
-                        .child(label),
-                )
-                .when(active, |el| {
+                .when(!collapsed, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(14.))
+                            .text_color(if active { p.text } else { p.muted })
+                            .child(label),
+                    )
+                })
+                .when(active && !collapsed, |el| {
                     el.child(div().flex_1())
                         .child(div().size(px(6.)).rounded(px(999.)).bg(p.accent))
                 })
@@ -70,6 +86,7 @@ impl AppView {
         };
 
         let view_theme = view.clone();
+        let view_toggle = view.clone();
         let dark = self.config.theme != "light";
         let running = self.launch.game_status.running;
         let status_text = if running {
@@ -78,55 +95,122 @@ impl AppView {
             "游戏未运行".to_owned()
         };
 
-        v_flex()
-            .w(px(212.))
+        let brand = if collapsed {
+            h_flex()
+                .w_full()
+                .justify_center()
+                .pt(px(8.))
+                .pb(px(10.))
+                .child(
+                    h_flex()
+                        .size(px(38.))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(12.))
+                        .bg(gradient(135., p.accent, p.pink))
+                        .shadow(vec![BoxShadow::new(px(0.), px(6.), p.shadow.into())
+                            .blur_radius(px(16.))])
+                        .child(icon(IconName::Sparkles, 20., p.on_accent)),
+                )
+        } else {
+            h_flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(6.))
+                .pt(px(8.))
+                .pb(px(14.))
+                .child(
+                    h_flex()
+                        .size(px(38.))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(12.))
+                        .bg(gradient(135., p.accent, p.pink))
+                        .shadow(vec![BoxShadow::new(px(0.), px(6.), p.shadow.into())
+                            .blur_radius(px(16.))])
+                        .child(icon(IconName::Sparkles, 20., p.on_accent)),
+                )
+                .child(
+                    v_flex()
+                        .gap(px(1.))
+                        .child(
+                            div()
+                                .text_size(px(17.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.text)
+                                .child("茜特拉莉"),
+                        )
+                        .child(div().text_size(px(11.)).text_color(p.muted).child("工具箱")),
+                )
+        };
+
+        let toggle_button = Button::new("sidebar-toggle")
+            .icon(if collapsed {
+                IconName::PanelLeftOpen
+            } else {
+                IconName::PanelLeftClose
+            })
+            .ghost()
+            .compact()
+            .on_click(move |_, _, cx| {
+                view_toggle.update(cx, |this, cx| {
+                    this.config.sidebar_collapsed = !this.config.sidebar_collapsed;
+                    this.save_config();
+                    cx.notify();
+                });
+            });
+
+        let nav_header = if collapsed {
+            h_flex()
+                .w_full()
+                .justify_center()
+                .pb(px(8.))
+                .child(toggle_button)
+        } else {
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .px(px(10.))
+                .pb(px(6.))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.faint)
+                        .child("导航"),
+                )
+                .child(toggle_button)
+        };
+
+        let mut sidebar = v_flex()
+            .w(if collapsed { px(64.) } else { px(212.) })
+            .flex_shrink_0()
             .h_full()
-            .bg(p.sidebar)
+            .bg(if transparent {
+                with_alpha(p.sidebar, 0.58)
+            } else {
+                p.sidebar
+            })
             .border_r_1()
-            .border_color(p.border)
-            .p(px(12.))
+            .border_color(if transparent {
+                with_alpha(p.border, 0.55)
+            } else {
+                p.border
+            })
+            .p(if collapsed { px(8.) } else { px(12.) })
             .gap(px(4.))
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .px(px(6.))
-                    .pt(px(8.))
-                    .pb(px(14.))
-                    .child(
-                        h_flex()
-                            .size(px(38.))
-                            .flex_shrink_0()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(12.))
-                            .bg(gradient(135., p.accent, p.pink))
-                            .shadow(vec![BoxShadow::new(px(0.), px(6.), p.shadow.into())
-                                .blur_radius(px(16.))])
-                            .child(icon(IconName::Sparkles, 20., p.on_accent)),
-                    )
-                    .child(
-                        v_flex()
-                            .gap(px(1.))
-                            .child(
-                                div()
-                                    .text_size(px(17.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(p.text)
-                                    .child("茜特拉莉"),
-                            )
-                            .child(div().text_size(px(11.)).text_color(p.muted).child("工具箱")),
-                    ),
-            )
-            .child(
-                div()
-                    .px(px(10.))
-                    .pb(px(6.))
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.faint)
-                    .child("导航"),
-            )
+            .child(brand)
+            .child(nav_header)
+            .child(nav(
+                "主页",
+                Page::Home,
+                self.page == Page::Home,
+                "nav-home",
+                IconName::House,
+            ))
             .child(nav(
                 "启动游戏",
                 Page::Launch,
@@ -142,23 +226,40 @@ impl AppView {
                 IconName::ScrollText,
             ))
             .child(nav(
+                "实时便笺",
+                Page::DailyNote,
+                self.page == Page::DailyNote,
+                "nav-daily-note",
+                IconName::Clock,
+            ))
+            .child(nav(
                 "设置",
                 Page::Settings,
                 self.page == Page::Settings,
                 "nav-settings",
                 IconName::Settings,
             ))
-            .child(div().flex_1())
-            .child(
+            .child(div().flex_1());
+
+        if !collapsed {
+            sidebar = sidebar.child(
                 v_flex()
                     .w_full()
                     .gap(px(6.))
                     .p(px(12.))
                     .mb(px(8.))
                     .rounded(px(14.))
-                    .bg(p.card)
+                    .bg(if transparent {
+                        with_alpha(p.card, 0.72)
+                    } else {
+                        p.card
+                    })
                     .border_1()
-                    .border_color(p.border)
+                    .border_color(if transparent {
+                        with_alpha(p.border, 0.65)
+                    } else {
+                        p.border
+                    })
                     .child(
                         h_flex()
                             .items_center()
@@ -191,29 +292,41 @@ impl AppView {
                                 "游戏增强未开启"
                             }),
                     ),
-            )
-            .child(
-                Button::new("theme-toggle")
-                    .label(if dark {
-                        "切换到浅色"
-                    } else {
-                        "切换到深色"
-                    })
-                    .icon(if dark { IconName::Sun } else { IconName::Moon })
-                    .ghost()
-                    .w_full()
-                    .on_click(move |_, window, cx| {
-                        view_theme.update(cx, |this, cx| this.toggle_theme(window, cx));
-                    }),
-            )
-            .child(
-                div()
-                    .px(px(8.))
-                    .pt(px(4.))
-                    .text_size(px(11.))
-                    .text_color(p.faint)
-                    .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
-            )
+            );
+        }
+
+        let theme_button = if collapsed {
+            Button::new("theme-toggle")
+                .icon(if dark { IconName::Sun } else { IconName::Moon })
+                .ghost()
+                .w_full()
+                .on_click(move |_, window, cx| {
+                    view_theme.update(cx, |this, cx| this.toggle_theme(window, cx));
+                })
+        } else {
+            Button::new("theme-toggle")
+                .label(if dark {
+                    "切换到浅色"
+                } else {
+                    "切换到深色"
+                })
+                .icon(if dark { IconName::Sun } else { IconName::Moon })
+                .ghost()
+                .w_full()
+                .on_click(move |_, window, cx| {
+                    view_theme.update(cx, |this, cx| this.toggle_theme(window, cx));
+                })
+        };
+
+        sidebar = sidebar.child(theme_button).child(
+            div()
+                .px(if collapsed { px(0.) } else { px(8.) })
+                .pt(px(4.))
+                .text_size(px(11.))
+                .text_color(p.faint)
+                .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+        );
+        sidebar
     }
 
     pub(super) fn render_status_bar(&self, p: Palette) -> Div {

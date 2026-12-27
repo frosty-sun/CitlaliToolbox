@@ -1,6 +1,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{h_flex, v_flex, Disableable as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::config::HostedUser;
@@ -156,7 +157,7 @@ impl AppView {
         .detach();
     }
 
-    fn do_sign_in(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn do_sign_in(&mut self, cx: &mut Context<Self>) {
         if self.sign.busy {
             return;
         }
@@ -473,5 +474,150 @@ impl AppView {
             );
         }
         Some(sign_box.into_any_element())
+    }
+}
+
+impl AppView {
+    /// 主页上的紧凑签到卡片。
+    pub(super) fn render_home_sign_card(&self, view: &Entity<AppView>, p: Palette) -> AnyElement {
+        let user = self.config.selected_user();
+        let role = self.config.selected_role();
+        let key = match (user, role) {
+            (Some(user), Some(role)) => Some(format!("{}:{}", user.mid, role.game_uid)),
+            _ => None,
+        };
+        let info = self
+            .sign
+            .info
+            .as_ref()
+            .filter(|info| key.as_deref() == Some(info.key.as_str()));
+        let completed_today = match (user, role) {
+            (Some(user), Some(role)) => {
+                let state_key = sign_state_key(&user.mid, role);
+                let today = server_day(&role.region);
+                self.config
+                    .sign_in_completed
+                    .get(&state_key)
+                    .map(|value| value == &format!("{}:{}", role.region, today))
+                    .unwrap_or(false)
+            }
+            _ => false,
+        };
+        let signed = info
+            .map(|info| info.is_sign)
+            .unwrap_or(completed_today);
+        let can_sign = user.is_some()
+            && role.map(|role| !role.is_oversea()).unwrap_or(false)
+            && !signed
+            && !self.sign.busy;
+        let detail = if user.is_none() {
+            "请先登录米游社账号".to_owned()
+        } else if role.is_none() {
+            "所选账号下没有原神角色".to_owned()
+        } else if role.map(|role| role.is_oversea()).unwrap_or(false) {
+            "暂不支持国际服签到".to_owned()
+        } else if let Some(info) = info {
+            format!(
+                "{} · 本月累计 {} 天{}",
+                if info.is_sign {
+                    "今日已签到"
+                } else {
+                    "今日未签到"
+                },
+                info.total_sign_day,
+                if info.missed > 0 {
+                    format!(" · 漏签 {} 天", info.missed)
+                } else {
+                    String::new()
+                }
+            )
+        } else if completed_today {
+            "今日已签到".to_owned()
+        } else if !self.sign.status.is_empty() {
+            self.sign.status.clone()
+        } else {
+            "登录后每天自动签到，也可手动立即签到。".to_owned()
+        };
+
+        let label = if self.sign.busy {
+            "签到中…"
+        } else if signed {
+            "今日已签到"
+        } else {
+            "立即签到"
+        };
+        let view_sign = view.clone();
+        let view_refresh = view.clone();
+        let refresh_icon = IconName::RefreshCw;
+        let mut card_el = v_flex()
+            .w_full()
+            .gap(px(8.))
+            .p(px(14.))
+            .rounded(px(14.))
+            .bg(rgba(0x0D1628CC))
+            .border_1()
+            .border_color(rgba(0xFFFFFF33))
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .child("签到"),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .when(role.is_some(), |el| {
+                                el.child(
+                                    div()
+                                        .id("home-sign-refresh")
+                                        .cursor_pointer()
+                                        .p(px(4.))
+                                        .rounded(px(6.))
+                                        .hover(|style| style.bg(rgba(0xFFFFFF22)))
+                                        .on_click(move |_, _, cx| {
+                                            view_refresh
+                                                .update(cx, |this, cx| this.load_sign_info(cx));
+                                        })
+                                        .child(icon(refresh_icon, 14., rgba(0xFFFFFFCC))),
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgba(0xFFFFFFCC))
+                    .child(detail),
+            );
+        if let Some(reward) = info.and_then(|info| info.reward.clone()) {
+            card_el = card_el.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(p.accent2)
+                    .child(format!("今日奖励：{reward}")),
+            );
+        }
+        card_el = card_el.child(
+            Button::new("home-sign-in")
+                .label(label)
+                .icon(IconName::CircleCheck)
+                .w_full()
+                .rounded(px(12.))
+                .bg(rgba(0xFFFFFF1A))
+                .text_color(rgb(0xFFFFFF))
+                .disabled(!can_sign)
+                .on_click(move |_, _, cx| {
+                    view_sign.update(cx, |this, cx| this.do_sign_in(cx));
+                }),
+        );
+        card_el.into_any_element()
     }
 }

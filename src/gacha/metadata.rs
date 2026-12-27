@@ -110,22 +110,44 @@ impl Metadata {
         self.items.get(&id)
     }
 
-    /// 找出包含该时间的祈愿活动（按 GachaType 匹配）。
-    pub fn event_for(&self, gacha_type: u32, time: DateTime<Utc>) -> Option<&GachaEvent> {
-        self.gacha_events
-            .iter()
-            .filter(|event| event.gacha_type == gacha_type && event.from <= time && time <= event.to)
-            .max_by_key(|event| event.from)
-    }
-
+    /// 判断五星是否为当期 UP。
+    ///
+    /// 兼容两类历史数据问题：
+    /// 1. 导入数据把角色活动祈愿二（400）统一归一化为 301，仅按 gacha_type 匹配会漏掉 400 卡池的 UP；
+    /// 2. 旧数据的 UTC 时间可能有数小时偏差，导致开池当天的抽取落在活动开始时间之前。
     pub fn is_up_orange(&self, gacha_type: u32, time: DateTime<Utc>, item_id: u32) -> Option<bool> {
-        let event = self.event_for(gacha_type, time)?;
-        if event.up_orange.is_empty() && event.up_purple.is_empty() {
-            return None;
+        let pool = event_pool(gacha_type);
+        let tolerance = chrono::Duration::hours(EVENT_TIME_TOLERANCE_HOURS);
+        let mut matched = false;
+        for event in &self.gacha_events {
+            if event_pool(event.gacha_type) != pool {
+                continue;
+            }
+            if event.to < time - tolerance || event.from > time + tolerance {
+                continue;
+            }
+            if event.up_orange.is_empty() && event.up_purple.is_empty() {
+                continue;
+            }
+            matched = true;
+            if event.up_orange.contains(&item_id) {
+                return Some(true);
+            }
         }
-        Some(event.up_orange.contains(&item_id))
+        matched.then_some(false)
     }
 }
+
+/// 祈愿配置类型：角色活动祈愿二（400）与角色活动祈愿一（301）共享同一套统计与卡池时间轴。
+pub fn event_pool(gacha_type: u32) -> u32 {
+    match gacha_type {
+        400 => 301,
+        _ => gacha_type,
+    }
+}
+
+/// 活动时间匹配容差，用于兼容旧数据中的时区偏差。
+pub const EVENT_TIME_TOLERANCE_HOURS: i64 = 12;
 
 fn parse_event_time(wire: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(wire)

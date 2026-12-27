@@ -757,6 +757,206 @@ pub fn sign_in(user: &HostedUser, role: &GameRole) -> Result<SignInOutcome> {
     Ok(SignInOutcome::Signed)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct DailyNoteExpedition {
+    pub finished: bool,
+    pub remained_time: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DailyNoteRecoveryTime {
+    pub day: i64,
+    pub hour: i64,
+    pub minute: i64,
+    pub second: i64,
+    pub reached: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DailyNoteTransformer {
+    pub obtained: bool,
+    pub recovery: Option<DailyNoteRecoveryTime>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DailyNoteArchonQuest {
+    pub status: String,
+    pub chapter_num: String,
+    pub chapter_title: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DailyNote {
+    pub current_resin: i64,
+    pub max_resin: i64,
+    pub resin_recovery_time: i64,
+    pub finished_task_num: i64,
+    pub total_task_num: i64,
+    pub is_extra_task_reward_received: bool,
+    pub current_expedition_num: i64,
+    pub max_expedition_num: i64,
+    pub expeditions: Vec<DailyNoteExpedition>,
+    pub current_home_coin: i64,
+    pub max_home_coin: i64,
+    pub home_coin_recovery_time: i64,
+    pub remain_resin_discount_num: i64,
+    pub resin_discount_num_limit: i64,
+    pub transformer: Option<DailyNoteTransformer>,
+    pub archon_quest_progress_present: bool,
+    pub archon_quest_finished: bool,
+    pub archon_quest: Option<DailyNoteArchonQuest>,
+    pub attendance_visible: bool,
+    pub stored_attendance: f64,
+    pub stored_attendance_refresh_countdown: i64,
+    pub fetched_at: chrono::DateTime<Utc>,
+}
+
+fn json_bool(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(number)) => number.as_i64().unwrap_or(0) != 0,
+        Some(Value::String(text)) => text.eq_ignore_ascii_case("true") || text == "1",
+        _ => false,
+    }
+}
+
+fn json_f64(value: Option<&Value>) -> f64 {
+    match value {
+        Some(Value::Number(number)) => number.as_f64().unwrap_or(0.0),
+        Some(Value::String(text)) => text.trim().parse::<f64>().unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+fn parse_daily_note(data: &Value) -> DailyNote {
+    let mut note = DailyNote {
+        current_resin: json_i64(data.get("current_resin")),
+        max_resin: json_i64(data.get("max_resin")),
+        resin_recovery_time: json_i64(data.get("resin_recovery_time")),
+        finished_task_num: json_i64(data.get("finished_task_num")),
+        total_task_num: json_i64(data.get("total_task_num")),
+        is_extra_task_reward_received: json_bool(data.get("is_extra_task_reward_received")),
+        current_expedition_num: json_i64(data.get("current_expedition_num")),
+        max_expedition_num: json_i64(data.get("max_expedition_num")),
+        current_home_coin: json_i64(data.get("current_home_coin")),
+        max_home_coin: json_i64(data.get("max_home_coin")),
+        home_coin_recovery_time: json_i64(data.get("home_coin_recovery_time")),
+        remain_resin_discount_num: json_i64(data.get("remain_resin_discount_num")),
+        resin_discount_num_limit: json_i64(data.get("resin_discount_num_limit")),
+        fetched_at: Utc::now(),
+        ..Default::default()
+    };
+
+    if let Some(expeditions) = data.get("expeditions").and_then(Value::as_array) {
+        for expedition in expeditions {
+            let status = json_text(expedition.get("status"));
+            note.expeditions.push(DailyNoteExpedition {
+                finished: status.eq_ignore_ascii_case("Finished"),
+                remained_time: json_i64(expedition.get("remained_time")),
+            });
+        }
+    }
+
+    if let Some(daily_task) = data.get("daily_task").filter(|value| value.is_object()) {
+        if note.total_task_num == 0 {
+            note.total_task_num = json_i64(daily_task.get("total_num"));
+        }
+        if note.finished_task_num == 0 {
+            note.finished_task_num = json_i64(daily_task.get("finished_num"));
+        }
+        if !note.is_extra_task_reward_received {
+            note.is_extra_task_reward_received =
+                json_bool(daily_task.get("is_extra_task_reward_received"));
+        }
+        note.attendance_visible = json_bool(daily_task.get("attendance_visible"));
+        note.stored_attendance = json_f64(daily_task.get("stored_attendance"));
+        note.stored_attendance_refresh_countdown =
+            json_i64(daily_task.get("stored_attendance_refresh_countdown"));
+    }
+
+    if let Some(transformer) = data.get("transformer").filter(|value| value.is_object()) {
+        let mut parsed = DailyNoteTransformer {
+            obtained: json_bool(transformer.get("obtained")),
+            recovery: None,
+        };
+        if let Some(recovery) = transformer
+            .get("recovery_time")
+            .filter(|value| value.is_object())
+        {
+            parsed.recovery = Some(DailyNoteRecoveryTime {
+                day: json_i64(recovery.get("Day").or_else(|| recovery.get("day"))),
+                hour: json_i64(recovery.get("Hour").or_else(|| recovery.get("hour"))),
+                minute: json_i64(recovery.get("Minute").or_else(|| recovery.get("minute"))),
+                second: json_i64(recovery.get("Second").or_else(|| recovery.get("second"))),
+                reached: json_bool(recovery.get("reached")),
+            });
+        }
+        note.transformer = Some(parsed);
+    }
+
+    if let Some(progress) = data
+        .get("archon_quest_progress")
+        .filter(|value| value.is_object())
+    {
+        note.archon_quest_progress_present = true;
+        let list = progress.get("list").and_then(Value::as_array);
+        note.archon_quest_finished = list.map(|items| items.is_empty()).unwrap_or(false);
+        if let Some(quest) = list.and_then(|items| items.first()) {
+            note.archon_quest = Some(DailyNoteArchonQuest {
+                status: json_text(quest.get("status")),
+                chapter_num: json_text(quest.get("chapter_num")),
+                chapter_title: json_text(quest.get("chapter_title")),
+            });
+        }
+    }
+
+    note
+}
+
+/// 获取原神实时便笺（树脂、每日委托、探索派遣、洞天宝钱等）。
+pub fn fetch_daily_note(user: &HostedUser, role: &GameRole) -> Result<DailyNote> {
+    if role.is_oversea() {
+        bail!("暂不支持国际服实时便笺");
+    }
+    let query = format!("role_id={}&server={}", role.game_uid, role.region);
+    let url = format!(
+        "https://api-takumi-record.mihoyo.com/game_record/app/genshin/api/dailyNote?{query}"
+    );
+    let ds = ds_gen2("xV8v4Qu54lUKrEYFZkJhB8cuOh9Asafs", false, "", &query);
+    let cookie = format!("{};{}", cookie_token_cookie(user), ltoken_cookie(user));
+    let headers = [
+        ("User-Agent", UA_CN),
+        ("Accept", "application/json"),
+        ("x-rpc-app_version", APP_VERSION),
+        ("x-rpc-client_type", "5"),
+        ("x-rpc-device_id", device_id_36()),
+        ("x-rpc-tool_verison", "v5.0.1-ys"),
+        ("Cookie", cookie.as_str()),
+        ("Referer", "https://webstatic.mihoyo.com"),
+        ("DS", &ds),
+    ];
+    let value = request_json("GET", &url, &headers, None).context("获取实时便笺失败")?;
+    let retcode = value.get("retcode").and_then(Value::as_i64).unwrap_or(-1);
+    let message = value
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("未知错误");
+    if retcode != 0 {
+        if retcode == -100 || retcode == 10001 {
+            bail!("登录状态已失效，请重新登录米游社账号");
+        }
+        if retcode == 1034 || retcode == -352 {
+            bail!("米游社要求进行验证，请前往「米游社-旅行工具-原神战绩-实时便笺」查看");
+        }
+        bail!("米游社返回错误: {message} (retcode={retcode})");
+    }
+    let data = value.get("data").unwrap_or(&Value::Null);
+    if data.is_null() {
+        bail!("未获取到实时便笺数据（{message}）");
+    }
+    Ok(parse_daily_note(data))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

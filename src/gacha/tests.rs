@@ -185,3 +185,26 @@ fn uigf_v3_legacy_import() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[test]
+fn up_classification_handles_collapsed_banner_and_time_skew() {
+    let metadata = Metadata::load_bundled().unwrap();
+    // 400 卡池的 UP 角色，历史数据中可能已被归一化为 301
+    let inside = Utc.with_ymd_and_hms(2025, 1, 10, 0, 0, 0).unwrap();
+    assert_eq!(
+        metadata.is_up_orange(301, inside, 10000107),
+        Some(true),
+        "角色活动祈愿二的 UP 角色应能被识别"
+    );
+    // 旧数据的 UTC 时间偏早数小时，开池当天的抽取仍应算作当期 UP
+    let early = Utc.with_ymd_and_hms(2021, 2, 2, 18, 0, 0).unwrap();
+    assert_eq!(
+        metadata.is_up_orange(301, early, 10000026),
+        Some(true),
+        "开池时间前的容差窗口应生效"
+    );
+    // 常驻五星（七七）不应被误判为 UP
+    assert_eq!(
+        metadata.is_up_orange(301, inside, 10000035),
+        Some(false)
+    );
+}

@@ -114,3 +114,13 @@ pub(super) fn ui_font() -> Font {
         ..Default::default()
     }
 }
+
+
+pub(super) fn with_alpha(color: Rgba, alpha: f32) -> Rgba {
+    Rgba {
+        r: color.r,
+        g: color.g,
+        b: color.b,
+        a: alpha,
+    }
+}

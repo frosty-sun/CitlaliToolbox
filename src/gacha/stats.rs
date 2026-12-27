@@ -310,55 +310,87 @@ fn summarize(
 }
 
 fn build_history(items: &[GachaItem], metadata: &Metadata) -> Vec<HistoryWish> {
-    let mut result = Vec::new();
+    use crate::gacha::metadata::{event_pool, EVENT_TIME_TOLERANCE_HOURS};
 
-    for event in &metadata.gacha_events {
-        if !matches!(event.gacha_type, 301 | 400 | 302 | 500) {
+    #[derive(Default)]
+    struct Acc {
+        total_count: i32,
+        orange_up: HashMap<u32, i32>,
+        purple_up: HashMap<u32, i32>,
+        orange_counts: HashMap<u32, i32>,
+        purple_counts: HashMap<u32, i32>,
+        blue_counts: HashMap<u32, i32>,
+    }
+
+    let events: Vec<&crate::gacha::metadata::GachaEvent> = metadata
+        .gacha_events
+        .iter()
+        .filter(|event| matches!(event.gacha_type, 301 | 400 | 302 | 500))
+        .collect();
+    let mut accumulators: Vec<Acc> = (0..events.len()).map(|_| Acc::default()).collect();
+    let tolerance = chrono::Duration::hours(EVENT_TIME_TOLERANCE_HOURS);
+
+    for item in items {
+        let Some(info) = metadata.item(item.item_id) else {
             continue;
-        }
-        let mut total_count = 0;
-        let mut orange_up: HashMap<u32, i32> = HashMap::new();
-        let mut purple_up: HashMap<u32, i32> = HashMap::new();
-        let mut orange_counts: HashMap<u32, i32> = HashMap::new();
-        let mut purple_counts: HashMap<u32, i32> = HashMap::new();
-        let mut blue_counts: HashMap<u32, i32> = HashMap::new();
-
-        for item in items {
-            if item.gacha_type as u32 != event.gacha_type {
+        };
+        let item_pool = event_pool(item.gacha_type as u32);
+        let mut best: Option<(usize, (bool, bool, i64, DateTime<Utc>))> = None;
+        for (index, event) in events.iter().enumerate() {
+            if event_pool(event.gacha_type) != item_pool {
                 continue;
             }
-            if item.time < event.from || item.time > event.to {
+            if item.time < event.from - tolerance || item.time > event.to + tolerance {
                 continue;
             }
-            let Some(info) = metadata.item(item.item_id) else {
-                continue;
+            let distance = if item.time < event.from {
+                (event.from - item.time).num_seconds()
+            } else if item.time > event.to {
+                (item.time - event.to).num_seconds()
+            } else {
+                0
             };
-            total_count += 1;
-            match info.quality {
-                5 => {
-                    *orange_counts.entry(item.item_id).or_insert(0) += 1;
-                    if event.up_orange.contains(&item.item_id) {
-                        *orange_up.entry(item.item_id).or_insert(0) += 1;
-                    }
-                }
-                4 => {
-                    *purple_counts.entry(item.item_id).or_insert(0) += 1;
-                    if event.up_purple.contains(&item.item_id) {
-                        *purple_up.entry(item.item_id).or_insert(0) += 1;
-                    }
-                }
-                3 => {
-                    *blue_counts.entry(item.item_id).or_insert(0) += 1;
-                }
-                _ => {}
+            let up_match = info.quality == 5 && event.up_orange.contains(&item.item_id);
+            let exact_type = event.gacha_type == item.gacha_type as u32;
+            let score = (up_match, exact_type, -distance, event.from);
+            if best.map(|(_, current)| score > current).unwrap_or(true) {
+                best = Some((index, score));
             }
         }
 
-        if total_count == 0 {
+        let Some((index, _)) = best else {
+            continue;
+        };
+        let event = events[index];
+        let acc = &mut accumulators[index];
+        acc.total_count += 1;
+        match info.quality {
+            5 => {
+                *acc.orange_counts.entry(item.item_id).or_insert(0) += 1;
+                if event.up_orange.contains(&item.item_id) {
+                    *acc.orange_up.entry(item.item_id).or_insert(0) += 1;
+                }
+            }
+            4 => {
+                *acc.purple_counts.entry(item.item_id).or_insert(0) += 1;
+                if event.up_purple.contains(&item.item_id) {
+                    *acc.purple_up.entry(item.item_id).or_insert(0) += 1;
+                }
+            }
+            3 => {
+                *acc.blue_counts.entry(item.item_id).or_insert(0) += 1;
+            }
+            _ => {}
+        }
+    }
+
+    let mut result = Vec::new();
+    for (event, acc) in events.iter().zip(accumulators) {
+        if acc.total_count == 0 {
             continue;
         }
 
-        let mut orange_up_list = to_count_items(orange_up, metadata);
+        let mut orange_up_list = to_count_items(acc.orange_up, metadata);
         // 保留卡池中的全部 UP 角色（即便本次未抽到，也展示为 0）
         for id in &event.up_orange {
             if !orange_up_list.iter().any(|item| item.id == *id) {
@@ -373,7 +405,7 @@ fn build_history(items: &[GachaItem], metadata: &Metadata) -> Vec<HistoryWish> {
             }
         }
 
-        let mut purple_up_list = to_count_items(purple_up, metadata);
+        let mut purple_up_list = to_count_items(acc.purple_up, metadata);
         for id in &event.up_purple {
             if !purple_up_list.iter().any(|item| item.id == *id) {
                 if let Some(info) = metadata.item(*id) {
@@ -393,12 +425,12 @@ fn build_history(items: &[GachaItem], metadata: &Metadata) -> Vec<HistoryWish> {
             gacha_type: event.gacha_type as i32,
             from: event.from,
             to: event.to,
-            total_count,
+            total_count: acc.total_count,
             orange_up: orange_up_list,
             purple_up: purple_up_list,
-            orange_counts: to_count_items(orange_counts, metadata),
-            purple_counts: to_count_items(purple_counts, metadata),
-            blue_counts: to_count_items(blue_counts, metadata),
+            orange_counts: to_count_items(acc.orange_counts, metadata),
+            purple_counts: to_count_items(acc.purple_counts, metadata),
+            blue_counts: to_count_items(acc.blue_counts, metadata),
         });
     }
 

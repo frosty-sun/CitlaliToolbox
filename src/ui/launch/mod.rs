@@ -262,7 +262,7 @@ impl AppView {
         }
     }
 
-    fn do_launch(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn do_launch(&mut self, cx: &mut Context<Self>) {
         if self.launch.launching {
             return;
         }
@@ -380,7 +380,7 @@ impl AppView {
         .detach();
     }
 
-    fn kill_game(&mut self) {
+    pub(super) fn kill_game(&mut self) {
         game::kill_game();
         self.launch.game_status = game::status();
         self.notice = "已请求结束游戏进程".to_owned();

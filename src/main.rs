@@ -3,6 +3,7 @@
 mod assets;
 mod config;
 mod gacha;
+mod home;
 mod hoyolab;
 mod paths;
 mod ui;
@@ -35,7 +36,7 @@ fn main() {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds {
                     origin: point(px(90.), px(70.)),
-                    size: size(px(1180.), px(780.)),
+                    size: size(px(1280.), px(760.)),
                 })),
                 window_min_size: Some(size(px(980.), px(640.))),
                 ..TitleBar::window_options()

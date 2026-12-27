@@ -13,6 +13,8 @@ pub struct AppConfig {
     pub game_path: String,
     pub data_dir: String,
     pub theme: String,
+    /// 左侧导航栏是否折叠为仅图标模式
+    pub sidebar_collapsed: bool,
     pub advanced_start_program: String,
     pub advanced_start_enabled: bool,
     pub delayed_on_game_launch: bool,
@@ -28,6 +30,8 @@ pub struct AppConfig {
     pub sign_in_completed: HashMap<String, String>,
     /// 每个角色最近一次签到失败的时间戳（Unix 秒）
     pub sign_in_last_failure: HashMap<String, i64>,
+    /// 停留在实时便笺页面时自动定时刷新
+    pub daily_note_auto_refresh: bool,
 }
 
 impl Default for AppConfig {
@@ -36,6 +40,7 @@ impl Default for AppConfig {
             game_path: String::new(),
             data_dir: String::new(),
             theme: "dark".to_owned(),
+            sidebar_collapsed: true,
             advanced_start_program: String::new(),
             advanced_start_enabled: false,
             delayed_on_game_launch: false,
@@ -47,6 +52,7 @@ impl Default for AppConfig {
             auto_sign_in: true,
             sign_in_completed: HashMap::new(),
             sign_in_last_failure: HashMap::new(),
+            daily_note_auto_refresh: true,
         }
     }
 }

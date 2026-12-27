@@ -1,0 +1,768 @@
+use std::time::{Duration, Instant};
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{h_flex, v_flex, Disableable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::hoyolab::{self, DailyNote};
+use crate::ui::theme::{gradient, Palette};
+use crate::ui::widgets::*;
+use crate::ui::{AppView, Page};
+
+const AUTO_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
+
+#[derive(Default)]
+pub(super) struct DailyNoteState {
+    pub(super) note: Option<DailyNote>,
+    pub(super) key: String,
+    pub(super) status: String,
+    pub(super) busy: bool,
+    pub(super) epoch: u64,
+    pub(super) last_attempt: Option<Instant>,
+    pub(super) last_success: Option<Instant>,
+}
+
+impl AppView {
+    pub(super) fn enter_daily_note(&mut self, cx: &mut Context<Self>) {
+        self.page = Page::DailyNote;
+        self.load_daily_note(cx);
+    }
+
+    /// 切换账号/角色或退出登录后，清空旧便笺并在当前位于便笺页时重新获取。
+    pub(super) fn reset_daily_note_for_selection(&mut self, cx: &mut Context<Self>) {
+        self.daily_note.epoch += 1;
+        self.daily_note.note = None;
+        self.daily_note.key.clear();
+        self.daily_note.status.clear();
+        self.daily_note.busy = false;
+        self.daily_note.last_attempt = None;
+        self.daily_note.last_success = None;
+        if self.page == Page::DailyNote {
+            self.load_daily_note(cx);
+        }
+    }
+
+    pub(super) fn load_daily_note(&mut self, cx: &mut Context<Self>) {
+        let Some(user) = self.config.selected_user().cloned() else {
+            self.daily_note.note = None;
+            self.daily_note.key.clear();
+            self.daily_note.status = "请先登录米游社账号".to_owned();
+            self.daily_note.busy = false;
+            cx.notify();
+            return;
+        };
+        let Some(role) = self.config.selected_role().cloned() else {
+            self.daily_note.note = None;
+            self.daily_note.key.clear();
+            self.daily_note.status = "所选米游社账号下没有可用的原神角色".to_owned();
+            self.daily_note.busy = false;
+            cx.notify();
+            return;
+        };
+        let key = format!("{}:{}:{}", user.mid, role.game_uid, role.region);
+        if role.is_oversea() {
+            self.daily_note.note = None;
+            self.daily_note.key = key;
+            self.daily_note.status = "暂不支持国际服实时便笺".to_owned();
+            self.daily_note.busy = false;
+            cx.notify();
+            return;
+        }
+        if self.daily_note.busy && self.daily_note.key == key {
+            return;
+        }
+
+        self.daily_note.epoch += 1;
+        let epoch = self.daily_note.epoch;
+        self.daily_note.key = key.clone();
+        self.daily_note.busy = true;
+        self.daily_note.status = "正在获取实时便笺信息…".to_owned();
+        self.daily_note.last_attempt = Some(Instant::now());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let bg_user = user.clone();
+            let bg_role = role.clone();
+            let result = cx
+                .background_spawn(async move {
+                    let token = hoyolab::ensure_cookie_token(&bg_user)?;
+                    let mut signed_user = bg_user.clone();
+                    signed_user.cookie_token = token.clone();
+                    let note = hoyolab::fetch_daily_note(&signed_user, &bg_role)?;
+                    Ok::<(String, DailyNote), anyhow::Error>((token, note))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.daily_note.epoch != epoch || this.daily_note.key != key {
+                    return;
+                }
+                this.daily_note.busy = false;
+                match result {
+                    Ok((token, note)) => {
+                        if let Some(stored) = this
+                            .config
+                            .users
+                            .iter_mut()
+                            .find(|item| item.mid == user.mid)
+                        {
+                            if !token.is_empty() && stored.cookie_token != token {
+                                stored.cookie_token = token;
+                                this.save_config();
+                            }
+                        }
+                        this.daily_note.note = Some(note);
+                        this.daily_note.status.clear();
+                        this.daily_note.last_success = Some(Instant::now());
+                    }
+                    Err(error) => {
+                        this.daily_note.status = format!("获取实时便笺失败: {error}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn daily_note_auto_refresh_due(&self) -> bool {
+        if !self.config.daily_note_auto_refresh || self.daily_note.busy {
+            return false;
+        }
+        match self.daily_note.last_attempt {
+            Some(last) => last.elapsed() >= AUTO_REFRESH_INTERVAL,
+            None => true,
+        }
+    }
+
+    pub(super) fn render_daily_note(
+        &self,
+        view: &Entity<AppView>,
+        p: Palette,
+    ) -> AnyElement {
+        let view_refresh = view.clone();
+        let mut root = v_flex()
+            .id("daily-note-scroll")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .p(px(24.))
+            .gap(px(16.))
+            .child(page_header(
+                "实时便笺",
+                "实时便笺",
+                "查看当前角色的树脂、每日委托、探索派遣与洞天状态",
+                p,
+                Some(
+                    h_flex()
+                        .gap(px(8.))
+                        .items_center()
+                        .child(
+                            Button::new("daily-note-refresh")
+                                .label(if self.daily_note.busy {
+                                    "刷新中…"
+                                } else {
+                                    "立即刷新"
+                                })
+                                .icon(IconName::RefreshCw)
+                                .primary()
+                                .disabled(self.daily_note.busy)
+                                .on_click(move |_, _, cx| {
+                                    view_refresh.update(cx, |this, cx| this.load_daily_note(cx));
+                                }),
+                        )
+                        .into_any_element(),
+                ),
+            ));
+
+        root = root.child(self.render_gacha_account_card(view, p));
+        root = root.child(
+            card(p).gap(px(8.)).child(config_switch(
+                "daily-note-auto-refresh",
+                "自动刷新",
+                "停留在本页面时每 5 分钟自动刷新实时便笺",
+                self.config.daily_note_auto_refresh,
+                view,
+                |config| &mut config.daily_note_auto_refresh,
+                p,
+            )),
+        );
+
+        let Some(user) = self.config.selected_user() else {
+            root = root.child(
+                card(p)
+                    .items_center()
+                    .gap(px(8.))
+                    .py(px(24.))
+                    .child(icon_tile(
+                        IconName::Clock,
+                        p.accent_soft,
+                        p.accent_bright,
+                        42.,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child("请先登录米游社账号"),
+                    )
+                    .child(muted_text("在上方登录账号并选择角色后即可查看实时便笺。", p)),
+            );
+            return root.into_any_element();
+        };
+        let Some(role) = self.config.selected_role() else {
+            root = root.child(
+                card(p).child(muted_text("所选米游社账号下没有可用的原神角色。", p)),
+            );
+            return root.into_any_element();
+        };
+
+        let key = format!("{}:{}:{}", user.mid, role.game_uid, role.region);
+        let note = self
+            .daily_note
+            .note
+            .as_ref()
+            .filter(|_| self.daily_note.key == key);
+
+        let mut status_parts = Vec::new();
+        status_parts.push(format!(
+            "当前角色：{}（UID {}）",
+            if role.nickname.is_empty() {
+                "未命名"
+            } else {
+                role.nickname.as_str()
+            },
+            role.game_uid
+        ));
+        if let Some(last) = self.daily_note.last_success {
+            let elapsed = last.elapsed().as_secs();
+            let text = if elapsed < 60 {
+                format!("{elapsed} 秒前")
+            } else if elapsed < 3600 {
+                format!("{} 分钟前", elapsed / 60)
+            } else {
+                format!("{} 小时前", elapsed / 3600)
+            };
+            status_parts.push(format!("上次刷新：{text}"));
+        }
+        let mut info_card = v_flex()
+            .w_full()
+            .gap(px(4.))
+            .p(px(12.))
+            .rounded(px(12.))
+            .bg(p.card_alt)
+            .border_1()
+            .border_color(p.border)
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .child(icon(IconName::Info, 14., p.accent_bright))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.muted)
+                            .child(status_parts.join(" · ")),
+                    ),
+            );
+        if !self.daily_note.status.is_empty() {
+            info_card = info_card.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(if self.daily_note.busy {
+                        p.muted
+                    } else {
+                        p.danger
+                    })
+                    .child(self.daily_note.status.clone()),
+            );
+        }
+        root = root.child(info_card);
+
+        let Some(note) = note else {
+            if !self.daily_note.busy && !role.is_oversea() {
+                root = root.child(card(p).child(muted_text(
+                    "还没有实时便笺数据，点击右上角「立即刷新」获取。",
+                    p,
+                )));
+            }
+            return root.into_any_element();
+        };
+
+        root = root.child(render_daily_note_content(note, p));
+        root.into_any_element()
+    }
+}
+
+fn render_daily_note_content(note: &DailyNote, p: Palette) -> AnyElement {
+    let resin_sub = if note.resin_recovery_time <= 0 || note.current_resin >= note.max_resin {
+        "已完全恢复".to_owned()
+    } else {
+        format!("还需 {}", format_remaining(note.resin_recovery_time))
+    };
+    let task_sub = if note.total_task_num <= 0 {
+        "暂无数据".to_owned()
+    } else if note.finished_task_num >= note.total_task_num {
+        if note.is_extra_task_reward_received {
+            "奖励已领取".to_owned()
+        } else {
+            "奖励未领取".to_owned()
+        }
+    } else {
+        "进行中".to_owned()
+    };
+    let expedition_sub = format!(
+        "{} / {}",
+        note.current_expedition_num, note.max_expedition_num
+    );
+    let home_sub = if note.max_home_coin == 0 {
+        "尚未解锁洞天".to_owned()
+    } else if note.current_home_coin >= note.max_home_coin {
+        "已达存储上限".to_owned()
+    } else {
+        format!("还需 {}", format_remaining(note.home_coin_recovery_time))
+    };
+
+    let tiles = h_flex()
+        .w_full()
+        .gap(px(12.))
+        .flex_wrap()
+        .child(note_tile(
+            IconName::Gem,
+            "原粹树脂",
+            format!("{}/{}", note.current_resin, note.max_resin),
+            resin_sub,
+            p.orange,
+            p,
+        ))
+        .child(note_tile(
+            IconName::CircleCheck,
+            "每日委托",
+            format!("{}/{}", note.finished_task_num, note.total_task_num),
+            task_sub,
+            p.green,
+            p,
+        ))
+        .child(note_tile(
+            IconName::Rocket,
+            "探索派遣",
+            expedition_sub.clone(),
+            if note.expeditions.iter().all(|item| item.finished) {
+                "全部已完成".to_owned()
+            } else {
+                "有派遣进行中".to_owned()
+            },
+            p.blue,
+            p,
+        ))
+        .child(note_tile(
+            IconName::Package,
+            "洞天宝钱",
+            if note.max_home_coin == 0 {
+                "—".to_owned()
+            } else {
+                format!("{}/{}", note.current_home_coin, note.max_home_coin)
+            },
+            home_sub.clone(),
+            p.purple,
+            p,
+        ));
+
+    let resin_detail = if note.resin_recovery_time <= 0 || note.current_resin >= note.max_resin {
+        "原粹树脂已完全恢复".to_owned()
+    } else {
+        format!(
+            "将于 {} 全部恢复 · 还需 {}",
+            recovery_target_text(note.fetched_at, note.resin_recovery_time),
+            format_remaining(note.resin_recovery_time)
+        )
+    };
+    let extra_task = if note.is_extra_task_reward_received {
+        "「每日委托」奖励已领取"
+    } else if note.finished_task_num >= note.total_task_num && note.total_task_num > 0 {
+        "「每日委托」奖励未领取"
+    } else {
+        "今日完成委托数量不足"
+    };
+    let resin_ratio = if note.max_resin > 0 {
+        note.current_resin as f32 / note.max_resin as f32
+    } else {
+        0.0
+    };
+    let task_ratio = if note.total_task_num > 0 {
+        note.finished_task_num as f32 / note.total_task_num as f32
+    } else {
+        0.0
+    };
+
+    let mut detail_cards = v_flex().w_full().gap(px(14.)).child(
+        h_flex()
+            .w_full()
+            .gap(px(14.))
+            .flex_wrap()
+            .child(
+                card(p)
+                    .flex_1()
+                    .min_w(px(320.))
+                    .child(detail_header(
+                        IconName::Gem,
+                        "原粹树脂",
+                        format!("{}/{}", note.current_resin, note.max_resin),
+                        p.orange,
+                        p,
+                    ))
+                    .child(progress_bar(resin_ratio, p.orange, p))
+                    .child(muted_text(resin_detail, p)),
+            )
+            .child(
+                card(p)
+                    .flex_1()
+                    .min_w(px(320.))
+                    .child(detail_header(
+                        IconName::CircleCheck,
+                        "每日委托",
+                        format!("{}/{}", note.finished_task_num, note.total_task_num),
+                        p.green,
+                        p,
+                    ))
+                    .child(progress_bar(task_ratio, p.green, p))
+                    .child(muted_text(extra_task, p))
+                    .when(note.attendance_visible, |el| {
+                        el.child(muted_text(
+                            format!(
+                                "长效历练点 {:.1} · {} 后重置",
+                                note.stored_attendance,
+                                format_remaining(note.stored_attendance_refresh_countdown)
+                            ),
+                            p,
+                        ))
+                    }),
+            ),
+    );
+
+    // 探索派遣
+    let mut expedition_rows = v_flex().w_full().gap(px(6.));
+    if note.expeditions.is_empty() {
+        expedition_rows = expedition_rows.child(muted_text("暂无探索派遣", p));
+    }
+    for (index, expedition) in note.expeditions.iter().enumerate() {
+        let (status_text, color) = if expedition.finished {
+            ("已完成".to_owned(), p.green)
+        } else {
+            (
+                format!("剩余 {}", format_remaining(expedition.remained_time)),
+                p.muted,
+            )
+        };
+        expedition_rows = expedition_rows.child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap(px(8.))
+                .px(px(10.))
+                .py(px(7.))
+                .rounded(px(10.))
+                .bg(p.card_alt)
+                .border_1()
+                .border_color(p.border)
+                .child(div().size(px(7.)).rounded(px(999.)).bg(color))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(p.text)
+                        .child(format!("派遣 {}", index + 1)),
+                )
+                .child(div().flex_1())
+                .child(div().text_size(px(12.)).text_color(color).child(status_text)),
+        );
+    }
+
+    let transformer_text = match &note.transformer {
+        None => "暂无数据".to_owned(),
+        Some(transformer) if !transformer.obtained => "尚未获得参量质变仪".to_owned(),
+        Some(transformer) => match &transformer.recovery {
+            Some(recovery) if recovery.reached => "已准备完成，可使用".to_owned(),
+            Some(recovery) => {
+                let mut parts = Vec::new();
+                if recovery.day > 0 {
+                    parts.push(format!("{} 天", recovery.day));
+                }
+                if recovery.hour > 0 {
+                    parts.push(format!("{} 时", recovery.hour));
+                }
+                if recovery.minute > 0 {
+                    parts.push(format!("{} 分", recovery.minute));
+                }
+                if recovery.second > 0 && parts.is_empty() {
+                    parts.push(format!("{} 秒", recovery.second));
+                }
+                if parts.is_empty() {
+                    "即将可使用".to_owned()
+                } else {
+                    format!("{}后可再次使用", parts.join(" "))
+                }
+            }
+            None => "已准备完成，可使用".to_owned(),
+        },
+    };
+    let discount_used = (note.resin_discount_num_limit - note.remain_resin_discount_num).max(0);
+    let discount_text = if note.resin_discount_num_limit <= 0 {
+        "暂无数据".to_owned()
+    } else {
+        format!(
+            "本周已消耗减半次数 {}/{}",
+            discount_used, note.resin_discount_num_limit
+        )
+    };
+    let archon = if !note.archon_quest_progress_present {
+        ("暂无数据".to_owned(), "魔神任务进度".to_owned())
+    } else if note.archon_quest_finished {
+        ("所有魔神任务已完成".to_owned(), "全部完成".to_owned())
+    } else if let Some(quest) = &note.archon_quest {
+        let status = match quest.status.as_str() {
+            "StatusFinished" => "全部完成",
+            "StatusOngoing" => "进行中",
+            "StatusNotOpen" => "尚未开启",
+            other if other.is_empty() => "进行中",
+            other => other,
+        };
+        (
+            format!("{} {}", quest.chapter_num, quest.chapter_title)
+                .trim()
+                .to_owned(),
+            status.to_owned(),
+        )
+    } else {
+        ("暂无数据".to_owned(), "魔神任务进度".to_owned())
+    };
+
+    detail_cards = detail_cards.child(
+        h_flex()
+            .w_full()
+            .gap(px(14.))
+            .flex_wrap()
+            .child(
+                card(p)
+                    .flex_1()
+                    .min_w(px(320.))
+                    .child(detail_header(
+                        IconName::Rocket,
+                        "探索派遣",
+                        expedition_sub,
+                        p.blue,
+                        p,
+                    ))
+                    .child(expedition_rows),
+            )
+            .child(
+                card(p)
+                    .flex_1()
+                    .min_w(px(320.))
+                    .child(detail_header(
+                        IconName::Package,
+                        "洞天宝钱",
+                        if note.max_home_coin == 0 {
+                            "—".to_owned()
+                        } else {
+                            format!("{}/{}", note.current_home_coin, note.max_home_coin)
+                        },
+                        p.purple,
+                        p,
+                    ))
+                    .child(muted_text(
+                        if note.max_home_coin == 0 {
+                            "尚未解锁洞天".to_owned()
+                        } else if note.home_coin_recovery_time <= 0
+                            || note.current_home_coin >= note.max_home_coin
+                        {
+                            "洞天宝钱已达存储上限".to_owned()
+                        } else {
+                            format!(
+                                "将于 {} 达到存储上限 · 还需 {}",
+                                recovery_target_text(note.fetched_at, note.home_coin_recovery_time),
+                                format_remaining(note.home_coin_recovery_time)
+                            )
+                        },
+                        p,
+                    ))
+                    .child(muted_text(home_sub, p)),
+            ),
+    );
+
+    detail_cards = detail_cards.child(
+        h_flex()
+            .w_full()
+            .gap(px(14.))
+            .flex_wrap()
+            .child(
+                card(p)
+                    .flex_1()
+                    .min_w(px(320.))
+                    .child(detail_header(
+                        IconName::Zap,
+                        "参量质变仪",
+                        String::new(),
+                        p.accent_bright,
+                        p,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child(transformer_text),
+                    ),
+            )
+            .child(
+                card(p)
+                    .flex_1()
+                    .min_w(px(320.))
+                    .child(detail_header(
+                        IconName::Swords,
+                        "周本减半",
+                        String::new(),
+                        p.orange,
+                        p,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text)
+                            .child(discount_text),
+                    ),
+            ),
+    );
+
+    detail_cards = detail_cards.child(
+        card(p)
+            .child(detail_header(
+                IconName::ScrollText,
+                "魔神任务",
+                archon.1,
+                p.accent2,
+                p,
+            ))
+            .child(
+                div()
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text)
+                    .child(archon.0),
+            ),
+    );
+
+    v_flex().w_full().gap(px(14.)).child(tiles).child(detail_cards).into_any_element()
+}
+
+fn note_tile(
+    icon_name: IconName,
+    label: &'static str,
+    value: String,
+    sub: String,
+    color: Rgba,
+    p: Palette,
+) -> AnyElement {
+    h_flex()
+        .flex_1()
+        .min_w(px(200.))
+        .items_center()
+        .gap(px(12.))
+        .p(px(16.))
+        .rounded(px(16.))
+        .bg(gradient(135., p.card, p.card_alt))
+        .border_1()
+        .border_color(p.border)
+        .shadow(vec![
+            BoxShadow::new(px(0.), px(6.), p.shadow.into()).blur_radius(px(18.))
+        ])
+        .child(icon_tile(icon_name, p.chip_bg, color, 38.))
+        .child(
+            v_flex()
+                .gap(px(1.))
+                .min_w(px(0.))
+                .child(div().text_size(px(11.)).text_color(p.muted).child(label))
+                .child(
+                    div()
+                        .text_size(px(21.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(color)
+                        .child(value),
+                )
+                .child(div().text_size(px(11.)).text_color(p.faint).child(sub)),
+        )
+        .into_any_element()
+}
+
+fn detail_header(
+    icon_name: IconName,
+    label: &'static str,
+    value: String,
+    color: Rgba,
+    p: Palette,
+) -> AnyElement {
+    h_flex()
+        .w_full()
+        .justify_between()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            h_flex()
+                .items_center()
+                .gap(px(8.))
+                .child(icon_tile(icon_name, p.chip_bg, color, 28.))
+                .child(title(label, p)),
+        )
+        .when(!value.is_empty(), |el| {
+            el.child(chip(value, p.chip_bg, color))
+        })
+        .into_any_element()
+}
+
+fn progress_bar(ratio: f32, color: Rgba, p: Palette) -> AnyElement {
+    let ratio = ratio.clamp(0.0, 1.0);
+    div()
+        .w_full()
+        .h(px(8.))
+        .rounded(px(999.))
+        .bg(p.chip_bg)
+        .overflow_hidden()
+        .child(
+            div()
+                .h_full()
+                .w(relative(ratio))
+                .rounded(px(999.))
+                .bg(color),
+        )
+        .into_any_element()
+}
+
+fn format_remaining(seconds: i64) -> String {
+    if seconds <= 0 {
+        return "已就绪".to_owned();
+    }
+    let days = seconds / 86400;
+    let hours = (seconds % 86400) / 3600;
+    let minutes = (seconds % 3600) / 60;
+    let mut parts = Vec::new();
+    if days > 0 {
+        parts.push(format!("{days} 天"));
+    }
+    if hours > 0 {
+        parts.push(format!("{hours} 时"));
+    }
+    if minutes > 0 || parts.is_empty() {
+        parts.push(format!("{minutes} 分"));
+    }
+    parts.join(" ")
+}
+
+fn recovery_target_text(fetched_at: chrono::DateTime<chrono::Utc>, seconds: i64) -> String {
+    let target = fetched_at + chrono::Duration::seconds(seconds.max(0));
+    target
+        .with_timezone(&chrono::Local)
+        .format("%m.%d %H:%M")
+        .to_string()
+}

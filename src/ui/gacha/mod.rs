@@ -17,12 +17,28 @@ mod actions;
 mod history;
 mod items;
 mod overview;
+mod records;
+
+pub(super) const RECORD_PAGE_SIZE: usize = 100;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum GachaTab {
     Overview,
     History,
     Items,
+    Records,
+}
+
+#[derive(Clone)]
+pub(super) struct GachaRecord {
+    pub(super) name: String,
+    pub(super) quality: u8,
+    pub(super) is_avatar: bool,
+    pub(super) pool_label: &'static str,
+    pub(super) pool_type: i32,
+    /// 该卡池内第几抽（最旧为 1）
+    pub(super) index: i32,
+    pub(super) time: chrono::DateTime<chrono::Utc>,
 }
 
 pub(super) struct GachaState {
@@ -30,6 +46,10 @@ pub(super) struct GachaState {
     pub(super) archives: Vec<crate::gacha::db::Archive>,
     pub(super) selected_uid: Option<String>,
     pub(super) statistics: Statistics,
+    pub(super) records: Vec<GachaRecord>,
+    pub(super) record_pool: i32,
+    pub(super) record_rarity: u8,
+    pub(super) record_page: usize,
     pub(super) status: String,
     pub(super) refreshing: bool,
     pub(super) show_manual: bool,
@@ -47,6 +67,10 @@ impl GachaState {
             archives: Vec::new(),
             selected_uid: None,
             statistics: Statistics::default(),
+            records: Vec::new(),
+            record_pool: 0,
+            record_rarity: 0,
+            record_page: 0,
             status: String::new(),
             refreshing: false,
             show_manual: false,
@@ -56,43 +80,110 @@ impl GachaState {
     }
 }
 
+impl GachaState {
+    pub(super) fn filtered_record_count(&self) -> usize {
+        self.records
+            .iter()
+            .filter(|record| self.record_pool == 0 || record.pool_type == self.record_pool)
+            .filter(|record| self.record_rarity == 0 || record.quality == self.record_rarity)
+            .count()
+    }
+}
+
+fn build_records(
+    metadata: &crate::gacha::metadata::Metadata,
+    items: &[crate::gacha::db::GachaItem],
+) -> Vec<GachaRecord> {
+    use std::collections::HashMap;
+
+    let mut pool_counts: HashMap<i32, i32> = HashMap::new();
+    let mut records = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(info) = metadata.item(item.item_id) else {
+            continue;
+        };
+        let pool_type = crate::gacha::api::to_query_type(item.query_type);
+        let pool_label = match pool_type {
+            100 => "新手祈愿",
+            200 => "常驻祈愿",
+            301 => {
+                if item.gacha_type == 400 {
+                    "角色活动·二"
+                } else {
+                    "角色活动·一"
+                }
+            }
+            302 => "武器活动祈愿",
+            500 => "集录祈愿",
+            _ => "其他祈愿",
+        };
+        let counter = pool_counts.entry(pool_type).or_insert(0);
+        *counter += 1;
+        records.push(GachaRecord {
+            name: info.name.clone(),
+            quality: info.quality,
+            is_avatar: info.is_avatar,
+            pool_label,
+            pool_type,
+            index: *counter,
+            time: item.time,
+        });
+    }
+    records
+}
+
 impl AppView {
     pub(super) fn reload_gacha(&mut self) {
-        let result =
-            (|| -> anyhow::Result<(Vec<crate::gacha::db::Archive>, Option<String>, Statistics)> {
-                let db = Database::open(&paths::database_path(&self.data_dir()))?;
-                let archives = db.archives()?;
-                let mut selected = self.gacha.selected_uid.clone();
-                if let Some(uid) = &selected {
-                    if !archives.iter().any(|archive| &archive.uid == uid) {
-                        selected = None;
-                    }
+        let metadata = self.metadata.clone();
+        let result = (|| -> anyhow::Result<(
+            Vec<crate::gacha::db::Archive>,
+            Option<String>,
+            Statistics,
+            Vec<GachaRecord>,
+        )> {
+            let db = Database::open(&paths::database_path(&self.data_dir()))?;
+            let archives = db.archives()?;
+            let mut selected = self.gacha.selected_uid.clone();
+            if let Some(uid) = &selected {
+                if !archives.iter().any(|archive| &archive.uid == uid) {
+                    selected = None;
                 }
-                if selected.is_none() {
-                    selected = archives
-                        .iter()
-                        .find(|archive| archive.is_selected)
-                        .map(|archive| archive.uid.clone())
-                        .or_else(|| archives.first().map(|archive| archive.uid.clone()));
-                }
-                let statistics = if let Some(uid) = &selected {
-                    if let Some(archive) = archives.iter().find(|archive| &archive.uid == uid) {
-                        let items = db.items(&archive.inner_id)?;
-                        stats::compute(&self.metadata, &items)
-                    } else {
-                        Statistics::default()
-                    }
+            }
+            if selected.is_none() {
+                selected = archives
+                    .iter()
+                    .find(|archive| archive.is_selected)
+                    .map(|archive| archive.uid.clone())
+                    .or_else(|| archives.first().map(|archive| archive.uid.clone()));
+            }
+            let (statistics, records) = if let Some(uid) = &selected {
+                if let Some(archive) = archives.iter().find(|archive| &archive.uid == uid) {
+                    let items = db.items(&archive.inner_id)?;
+                    let statistics = stats::compute(&metadata, &items);
+                    let records = build_records(&metadata, &items);
+                    (statistics, records)
                 } else {
-                    Statistics::default()
-                };
-                Ok((archives, selected, statistics))
-            })();
+                    (Statistics::default(), Vec::new())
+                }
+            } else {
+                (Statistics::default(), Vec::new())
+            };
+            Ok((archives, selected, statistics, records))
+        })();
 
         match result {
-            Ok((archives, selected, statistics)) => {
+            Ok((archives, selected, statistics, records)) => {
                 self.gacha.archives = archives;
                 self.gacha.selected_uid = selected;
                 self.gacha.statistics = statistics;
+                self.gacha.records = records;
+                let total_pages = self
+                    .gacha
+                    .filtered_record_count()
+                    .div_ceil(RECORD_PAGE_SIZE);
+                if self.gacha.record_page >= total_pages.max(1) {
+                    self.gacha.record_page = total_pages.saturating_sub(1);
+                }
             }
             Err(error) => {
                 self.notice = format!("读取祈愿数据库失败: {error}");
@@ -503,6 +594,13 @@ impl AppView {
                     self.gacha.tab == GachaTab::Items,
                     "gacha-tab-items",
                     IconName::Package,
+                ))
+                .child(tab(
+                    "全部记录",
+                    GachaTab::Records,
+                    self.gacha.tab == GachaTab::Records,
+                    "gacha-tab-records",
+                    IconName::ListClock,
                 )),
         );
 
@@ -510,6 +608,7 @@ impl AppView {
             GachaTab::Overview => root.child(self.render_gacha_overview(p)),
             GachaTab::History => root.child(self.render_gacha_history(p)),
             GachaTab::Items => root.child(self.render_gacha_items(p)),
+            GachaTab::Records => root.child(self.render_gacha_records(view, p)),
         };
 
         let _ = cx;

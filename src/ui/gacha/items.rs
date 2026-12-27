@@ -40,6 +40,13 @@ impl AppView {
                 &stats.purple_weapons,
                 p,
                 p.purple,
+            ))
+            .child(render_counts_card(
+                "三星武器",
+                IconName::Swords,
+                &stats.blue_weapons,
+                p,
+                p.blue,
             ));
         root.into_any_element()
     }

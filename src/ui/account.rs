@@ -75,6 +75,7 @@ impl AppView {
         self.notice = self.account.login_status.clone();
         self.save_config();
         self.load_sign_info(cx);
+        self.reset_daily_note_for_selection(cx);
         self.auto_sign_in(cx);
     }
 
@@ -302,6 +303,7 @@ impl AppView {
         self.notice = self.account.login_status.clone();
         self.save_config();
         self.load_sign_info(cx);
+        self.reset_daily_note_for_selection(cx);
     }
 
     fn select_account_user(&mut self, mid: &str, cx: &mut Context<Self>) {
@@ -324,6 +326,7 @@ impl AppView {
         self.sign.info_key.clear();
         self.save_config();
         self.load_sign_info(cx);
+        self.reset_daily_note_for_selection(cx);
     }
 
     fn select_account_role(&mut self, game_uid: &str, cx: &mut Context<Self>) {
@@ -332,6 +335,7 @@ impl AppView {
         self.sign.info_key.clear();
         self.save_config();
         self.load_sign_info(cx);
+        self.reset_daily_note_for_selection(cx);
     }
 
     pub(super) fn render_gacha_account_card(
