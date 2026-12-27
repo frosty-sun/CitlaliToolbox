@@ -9,6 +9,9 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
+use windows_sys::Win32::System::Com::{
+    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+};
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ, FILE_MAP_WRITE,
     MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
@@ -78,7 +81,25 @@ pub fn shell_execute_ex(
 }
 
 pub fn shell_open(file: &str, params: &str, dir: &str) -> Result<()> {
-    shell_execute_ex(file, params, dir, false).map(|_| ())
+    // ShellExecuteEx 在部分线程（尤其是后台工作线程）上需要先初始化 COM；
+    // 重复初始化时返回 S_FALSE 或 RPC_E_CHANGED_MODE，按 HRESULT 判定是否配平卸载。
+    let com = unsafe {
+        CoInitializeEx(
+            null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        )
+    };
+    let result = shell_execute_ex(file, params, dir, false).map(|handle| {
+        if let Some(handle) = handle {
+            close_handle(handle);
+        }
+    });
+    if com >= 0 {
+        unsafe {
+            CoUninitialize();
+        }
+    }
+    result
 }
 
 /// 当前进程是否以管理员身份运行。

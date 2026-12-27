@@ -46,6 +46,7 @@ impl AppView {
                     Ok(update::CheckOutcome::Available(info)) => {
                         this.notice =
                             format!("发现新版本 v{}，可在「设置」中下载更新", info.version);
+                        this.update_prompt = true;
                         UpdateState::Available(info)
                     }
                     Err(_) if silent => UpdateState::Idle,
@@ -55,6 +56,189 @@ impl AppView {
             });
         })
         .detach();
+    }
+
+    /// 在后台线程打开链接，避免 ShellExecuteEx 阻塞界面线程导致卡死。
+    fn open_link_async(
+        &mut self,
+        url: String,
+        failure: &'static str,
+        dismiss_prompt: bool,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { system::shell_open(&url, "", "") })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        if dismiss_prompt {
+                            this.update_prompt = false;
+                        }
+                    }
+                    Err(error) => {
+                        this.notice = format!("{failure}: {error}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn render_update_dialog(
+        &self,
+        view: &Entity<AppView>,
+        p: Palette,
+    ) -> AnyElement {
+        let UpdateState::Available(info) = &self.update else {
+            return div().into_any_element();
+        };
+        let download = info
+            .download_url
+            .clone()
+            .unwrap_or_else(|| info.page_url.clone());
+        let page = info.page_url.clone();
+        let version = info.version.clone();
+
+        let view_later = view.clone();
+        let view_download = view.clone();
+        let view_page = view.clone();
+
+        h_flex()
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .size_full()
+            .occlude()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x0A0714A6))
+            .child(
+                v_flex()
+                    .w(px(430.))
+                    .p(px(22.))
+                    .gap(px(14.))
+                    .rounded(px(18.))
+                    .bg(p.card)
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .shadow(vec![
+                        BoxShadow::new(px(0.), px(18.), p.shadow.into())
+                            .blur_radius(px(40.))
+                    ])
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(icon_tile(
+                                IconName::Sparkles,
+                                p.accent_soft,
+                                p.accent_bright,
+                                44.,
+                            ))
+                            .child(
+                                v_flex()
+                                    .gap(px(3.))
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(16.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.text)
+                                                    .child("发现新版本"),
+                                            )
+                                            .child(chip(
+                                                format!("v{version}"),
+                                                p.orange_soft,
+                                                p.orange,
+                                            )),
+                                    )
+                                    .child(muted_text("新版本已发布，可立即前往下载更新。", p)),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap(px(4.))
+                            .p(px(12.))
+                            .rounded(px(12.))
+                            .bg(p.card_alt)
+                            .border_1()
+                            .border_color(p.border)
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(p.text)
+                                    .child(format!(
+                                        "当前版本 v{}  →  最新版本 v{version}",
+                                        env!("CARGO_PKG_VERSION")
+                                    )),
+                            )
+                            .child(muted_text(
+                                "下载安装包后运行即可完成更新，本地数据不会丢失。",
+                                p,
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                Button::new("update-dialog-later")
+                                    .label("稍后再说")
+                                    .ghost()
+                                    .on_click(move |_, _, cx| {
+                                        view_later.update(cx, |this, cx| {
+                                            this.update_prompt = false;
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("update-dialog-page")
+                                    .label("查看发布页")
+                                    .icon(IconName::ExternalLink)
+                                    .outline()
+                                    .on_click(move |_, _, cx| {
+                                        let page = page.clone();
+                                        view_page.update(cx, |this, cx| {
+                                            this.open_link_async(
+                                                page,
+                                                "打开发布页失败",
+                                                true,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("update-dialog-download")
+                                    .label("前往下载")
+                                    .icon(IconName::Download)
+                                    .primary()
+                                    .on_click(move |_, _, cx| {
+                                        let download = download.clone();
+                                        view_download.update(cx, |this, cx| {
+                                            this.open_link_async(
+                                                download,
+                                                "打开下载页面失败",
+                                                true,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 
     pub(super) fn render_update_card(&self, view: &Entity<AppView>, p: Palette) -> AnyElement {
@@ -143,12 +327,15 @@ impl AppView {
                                 .icon(IconName::Download)
                                 .primary()
                                 .on_click(move |_, _, cx| {
-                                    if let Err(error) = system::shell_open(&download, "", "") {
-                                        view_download.update(cx, |this, cx| {
-                                            this.notice = format!("打开下载页面失败: {error}");
-                                            cx.notify();
-                                        });
-                                    }
+                                    let download = download.clone();
+                                    view_download.update(cx, |this, cx| {
+                                        this.open_link_async(
+                                            download,
+                                            "打开下载页面失败",
+                                            false,
+                                            cx,
+                                        );
+                                    });
                                 }),
                         )
                         .child(
@@ -157,12 +344,15 @@ impl AppView {
                                 .icon(IconName::ExternalLink)
                                 .ghost()
                                 .on_click(move |_, _, cx| {
-                                    if let Err(error) = system::shell_open(&page, "", "") {
-                                        view_page.update(cx, |this, cx| {
-                                            this.notice = format!("打开发布页失败: {error}");
-                                            cx.notify();
-                                        });
-                                    }
+                                    let page = page.clone();
+                                    view_page.update(cx, |this, cx| {
+                                        this.open_link_async(
+                                            page,
+                                            "打开发布页失败",
+                                            false,
+                                            cx,
+                                        );
+                                    });
                                 }),
                         )
                         .into_any_element()

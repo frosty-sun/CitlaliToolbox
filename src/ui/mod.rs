@@ -55,6 +55,7 @@ pub struct AppView {
     home: HomeState,
     sign: SignState,
     update: UpdateState,
+    update_prompt: bool,
 }
 
 impl AppView {
@@ -100,6 +101,7 @@ impl AppView {
             },
             sign: SignState::default(),
             update: UpdateState::default(),
+            update_prompt: false,
         };
 
         this.bind_launch_inputs(window, cx);
@@ -260,14 +262,18 @@ impl Render for AppView {
             .child(content)
             .when(!is_home, |el| el.child(self.render_status_bar(p)));
 
-        root.child(titlebar)
+        let mut root = root
+            .child(titlebar)
             .child(
                 h_flex()
                     .flex_1()
                     .min_h(px(0.))
                     .child(self.render_sidebar(&view, p))
                     .child(content_column),
-            )
-            .into_any_element()
+            );
+        if self.update_prompt {
+            root = root.child(self.render_update_dialog(&view, p));
+        }
+        root.into_any_element()
     }
 }
