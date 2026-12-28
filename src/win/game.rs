@@ -706,50 +706,23 @@ fn backup_config(data_dir: &Path, game_dir: &Path, is_oversea: bool) {
     let _ = fs::copy(source, cache.join(name));
 }
 
-/// 比较两个版本号的主次版本是否一致（例如 7.3.0 与 7.3.1 视为同一游戏版本系列）。
-fn same_game_family(left: &str, right: &str) -> bool {
-    fn family(version: &str) -> Option<(u32, u32)> {
-        let mut parts = version.trim().trim_start_matches(['v', 'V']).split('.');
-        let major = parts.next()?.parse().ok()?;
-        let minor = parts.next()?.parse().ok()?;
-        Some((major, minor))
+/// 选择要注入的 CitlaliIsland DLL。
+///
+/// 不再按游戏版本拒绝注入：游戏更新后部分特征码可能失效，但其余功能仍可工作，
+/// 插件侧会对未命中的特征码跳过对应逻辑。优先使用从 GitHub Release 更新下来的
+/// 插件，没有时回退到内置投递的 DLL。
+fn resolve_island_dll(data_dir: &Path) -> Result<PathBuf> {
+    if let Some((_version, path)) = plugins::update::installed_island(data_dir) {
+        return Ok(path);
     }
-    matches!((family(left), family(right)), (Some(left), Some(right)) if left == right)
-}
 
-fn resolve_island_dll(data_dir: &Path, info: &GameInfo) -> Result<PathBuf> {
     let repo = data_dir.join("Repository").join("Snap.ContentDelivery");
-    let wanted_version = info
-        .installed_version
-        .clone()
-        .unwrap_or_else(|| assets::ISLAND_VERSION.to_owned());
-
-    // 优先使用从 GitHub Release 更新下来的插件（需与当前游戏版本兼容）。
-    if let Some((version, path)) = plugins::update::installed_island(data_dir) {
-        if version == wanted_version || same_game_family(&version, &wanted_version) {
-            return Ok(path);
-        }
+    let builtin = repo.join(format!("CitlaliIsland_{}.dll", assets::ISLAND_VERSION));
+    if builtin.is_file() {
+        return Ok(builtin);
     }
 
-    let wanted = repo.join(format!(
-        "CitlaliIsland_{wanted_version}.dll"
-    ));
-    if wanted.is_file() {
-        return Ok(wanted);
-    }
-
-    let fallback = repo.join(format!(
-        "CitlaliIsland_{}.dll",
-        assets::ISLAND_VERSION
-    ));
-    if fallback.is_file() && info.installed_version.is_none() {
-        return Ok(fallback);
-    }
-
-    bail!(
-        "当前游戏版本（{wanted_version}）暂不支持增强功能（内置支持 {built} 版本）。\n请更新工具箱以匹配游戏版本。",
-        built = assets::ISLAND_VERSION
-    );
+    bail!("未找到游戏增强插件文件，请重新安装工具箱")
 }
 
 /// 启动游戏。启用了任一插件时通过 Helper 注入并下发插件配置，否则普通启动。
@@ -846,7 +819,7 @@ pub fn launch_game(
         }
 
         let island_dll = if needs_island {
-            Some(resolve_island_dll(data_dir, &info)?)
+            Some(resolve_island_dll(data_dir)?)
         } else {
             None
         };
@@ -868,7 +841,7 @@ pub fn launch_game(
         if let Some(island_dll) = island_dll {
             let config_path = plugins::island_config_path(data_dir);
             let values = plugins::island_config_values(settings, plugins_map, 0);
-            let island_shared = IslandShared::create(&config_path, &values)?;
+            let island_shared = IslandShared::create(&config_path, &values, info.is_oversea)?;
             let island_dll_w = island_dll.to_string_lossy().into_owned();
             client.load_library("Island", &island_dll_w)?;
             shared = Some(island_shared);
@@ -1311,5 +1284,35 @@ mod tests {
         );
         // 清单默认值自动补齐
         assert_eq!(values["resin_original"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn resolve_island_dll_accepts_mismatched_plugin_versions() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("citlali-island-dll-{nanos}"));
+        let repo = root.join("Repository").join("Snap.ContentDelivery");
+        std::fs::create_dir_all(&repo).unwrap();
+        let builtin = repo.join(format!("CitlaliIsland_{}.dll", assets::ISLAND_VERSION));
+        std::fs::write(&builtin, b"MZ").unwrap();
+
+        // 没有下载的插件时回退内置 DLL
+        assert_eq!(resolve_island_dll(&root).unwrap(), builtin);
+
+        // 下载的插件与当前游戏版本不同也继续使用，不再阻止注入
+        let plugin_dir = root.join("plugins").join("island");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        let downloaded = plugin_dir.join("CitlaliIsland_7.4.0.dll");
+        std::fs::write(&downloaded, b"MZ").unwrap();
+        std::fs::write(
+            plugin_dir.join("install.json"),
+            r#"{"version":"7.4.0","file":"CitlaliIsland_7.4.0.dll","manifests":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(resolve_island_dll(&root).unwrap(), downloaded);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -115,34 +115,47 @@ impl AppView {
                 )
         } else {
             h_flex()
+                .w_full()
                 .items_center()
-                .gap(px(10.))
-                .px(px(6.))
                 .pt(px(8.))
-                .pb(px(14.))
+                .pb(px(10.))
                 .child(
                     h_flex()
-                        .size(px(38.))
-                        .flex_shrink_0()
+                        .h(px(38.))
                         .items_center()
-                        .justify_center()
-                        .rounded(px(12.))
-                        .bg(gradient(135., p.accent, p.pink))
-                        .shadow(vec![BoxShadow::new(px(0.), px(6.), p.shadow.into())
-                            .blur_radius(px(16.))])
-                        .child(icon(IconName::Sparkles, 20., p.on_accent)),
-                )
-                .child(
-                    v_flex()
-                        .gap(px(1.))
+                        .gap(px(10.))
+                        .px(px(6.))
                         .child(
-                            div()
-                                .text_size(px(17.))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(p.text)
-                                .child("茜特拉莉"),
+                            h_flex()
+                                .size(px(38.))
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(12.))
+                                .bg(gradient(135., p.accent, p.pink))
+                                .shadow(vec![BoxShadow::new(px(0.), px(6.), p.shadow.into())
+                                    .blur_radius(px(16.))])
+                                .child(icon(IconName::Sparkles, 20., p.on_accent)),
                         )
-                        .child(div().text_size(px(11.)).text_color(p.muted).child("工具箱")),
+                        .child(
+                            v_flex()
+                                .gap(px(1.))
+                                .child(
+                                    div()
+                                        .line_height(px(20.))
+                                        .text_size(px(17.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(p.text)
+                                        .child("茜特拉莉"),
+                                )
+                                .child(
+                                    div()
+                                        .line_height(px(14.))
+                                        .text_size(px(11.))
+                                        .text_color(p.muted)
+                                        .child("工具箱"),
+                                ),
+                        ),
                 )
         };
 
@@ -162,9 +175,13 @@ impl AppView {
                 });
             });
 
+        // 折叠/展开时折叠按钮固定在同一屏幕位置：左侧 32px 中心，
+        // 因此展开态用 40px 宽的固定槽位（12px 边距 + 20px 半宽 = 32px），
+        // 折叠态整栏居中（64px / 2 = 32px）。
         let nav_header = if collapsed {
             h_flex()
                 .w_full()
+                .items_center()
                 .justify_center()
                 .pb(px(8.))
                 .child(toggle_button)
@@ -172,9 +189,15 @@ impl AppView {
             h_flex()
                 .w_full()
                 .items_center()
-                .justify_between()
-                .px(px(10.))
-                .pb(px(6.))
+                .gap(px(4.))
+                .pb(px(8.))
+                .child(
+                    h_flex()
+                        .w(px(40.))
+                        .flex_shrink_0()
+                        .justify_center()
+                        .child(toggle_button),
+                )
                 .child(
                     div()
                         .text_size(px(11.))
@@ -182,7 +205,6 @@ impl AppView {
                         .text_color(p.faint)
                         .child("导航"),
                 )
-                .child(toggle_button)
         };
 
         let mut sidebar = v_flex()
@@ -200,7 +222,9 @@ impl AppView {
             } else {
                 p.border
             })
-            .p(if collapsed { px(8.) } else { px(12.) })
+            .px(if collapsed { px(8.) } else { px(12.) })
+            .pt(px(8.))
+            .pb(if collapsed { px(8.) } else { px(12.) })
             .gap(px(4.))
             .child(brand)
             .child(nav_header)

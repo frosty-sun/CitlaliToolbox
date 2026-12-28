@@ -96,7 +96,7 @@ unsafe impl Send for IslandShared {}
 
 impl IslandShared {
     /// 创建共享内存控制块，并写入首份配置与初始修订号。
-    pub fn create(config_path: &Path, initial_values: &Value) -> Result<Self> {
+    pub fn create(config_path: &Path, initial_values: &Value, is_oversea: bool) -> Result<Self> {
         let mapping = SharedMapping::create(ISLAND_SHM_NAME, ISLAND_SHM_SIZE)?;
         let mut shared = Self {
             mapping,
@@ -106,6 +106,7 @@ impl IslandShared {
         unsafe {
             let header = &mut *shared.mapping.as_mut_ptr::<SharedHeader>();
             *header = SharedHeader::default();
+            header.is_oversea = i32::from(is_oversea);
             write_config_path(&mut header.config_path, config_path);
         }
         shared.sync(initial_values)?;
