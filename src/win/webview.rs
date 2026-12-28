@@ -170,7 +170,13 @@ unsafe extern "system" fn window_proc(
 /// 打开米游社网页登录窗口并等待用户完成登录，返回页面 Cookie。
 pub fn login(user_data_dir: &std::path::Path, timeout: Duration) -> Result<HashMap<String, String>> {
     let user_data = wide(&user_data_dir.to_string_lossy());
-    let url = wide(LOGIN_URL);
+    // 登录页是哈希路由单页应用，必须带 `#/login` 才会渲染登录表单，否则白屏。
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis())
+        .unwrap_or(0);
+    let login_url = format!("{LOGIN_URL}&t={timestamp}#/login");
+    let url = wide(&login_url);
     let title = wide("米游社网页登录");
     let context = Arc::new(LoginContext {
         done: AtomicBool::new(false),
