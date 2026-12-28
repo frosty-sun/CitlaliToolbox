@@ -13,6 +13,7 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use ureq::ResponseExt as _;
 
 use crate::plugins::PluginManifest;
 
@@ -59,29 +60,7 @@ struct InstalledIsland {
     manifests: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
-struct ReleaseDto {
-    #[serde(default)]
-    tag_name: String,
-    #[serde(default)]
-    html_url: String,
-    #[serde(default)]
-    body: String,
-    #[serde(default)]
-    draft: bool,
-    #[serde(default)]
-    prerelease: bool,
-    #[serde(default)]
-    assets: Vec<AssetDto>,
-}
-
-#[derive(Debug, Deserialize)]
-struct AssetDto {
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    browser_download_url: String,
-}
+const ISLAND_RELEASES_BASE: &str = "https://github.com/yhc0501/CitlaliIsland/releases";
 
 fn agent() -> ureq::Agent {
     let config = ureq::config::Config::builder()
@@ -201,50 +180,252 @@ pub fn installed_island_version(data_dir: &Path) -> String {
         .unwrap_or_else(|| crate::assets::ISLAND_VERSION.to_owned())
 }
 
-/// 检查 CitlaliIsland 最新发布版本。
-pub fn check_island(installed: &str) -> Result<CheckOutcome> {
-    let url = format!("https://api.github.com/repos/{ISLAND_REPO}/releases");
+/// 解析最新正式版标签：跟随 Releases 的 `/latest` 重定向，避免 GitHub API 匿名限流。
+fn latest_release_tag() -> Result<Option<String>> {
+    let response = agent()
+        .get(&format!("{ISLAND_RELEASES_BASE}/latest"))
+        .header("User-Agent", "CitlaliToolbox")
+        .call();
+    let response = match response {
+        Ok(response) => response,
+        Err(ureq::Error::StatusCode(404)) => return Ok(None),
+        Err(error) => return Err(anyhow!("无法连接到 GitHub: {error}")),
+    };
+    let final_url = response.get_uri().to_string();
+    let tag = final_url
+        .split("/releases/tag/")
+        .nth(1)
+        .and_then(|rest| rest.split(['?', '#']).next())
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
+        .map(str::to_owned);
+    Ok(tag)
+}
+
+/// 读取发布页的附件列表（HTML 片段），不经过 GitHub API。
+fn fetch_release_assets(tag: &str) -> Result<Vec<(String, String)>> {
+    let url = format!("{ISLAND_RELEASES_BASE}/expanded_assets/{tag}");
     let mut response = agent()
         .get(&url)
         .header("User-Agent", "CitlaliToolbox")
-        .header("Accept", "application/vnd.github+json")
         .call()
         .map_err(|error| anyhow!("无法连接到 GitHub: {error}"))?;
-    let text = response
+    let html = response
         .body_mut()
         .read_to_string()
         .map_err(|error| anyhow!("读取响应失败: {error}"))?;
-    let releases: Vec<ReleaseDto> =
-        serde_json::from_str(&text).map_err(|error| anyhow!("解析发布信息失败: {error}"))?;
-    let Some(release) = releases
-        .into_iter()
-        .find(|release| !release.draft && !release.prerelease && !release.tag_name.trim().is_empty())
-    else {
+    Ok(parse_release_assets(&html, tag))
+}
+
+fn parse_release_assets(html: &str, tag: &str) -> Vec<(String, String)> {
+    let marker = format!("/{ISLAND_REPO}/releases/download/{tag}/");
+    let mut assets: Vec<(String, String)> = Vec::new();
+    let mut rest = html;
+    while let Some(position) = rest.find(&marker) {
+        rest = &rest[position + marker.len()..];
+        let end = rest
+            .find(|ch: char| {
+                ch == '"' || ch == '\'' || ch == '<' || ch == '&' || ch.is_whitespace()
+            })
+            .unwrap_or(rest.len());
+        let encoded = &rest[..end];
+        if encoded.is_empty() {
+            continue;
+        }
+        let name = percent_decode(encoded);
+        if assets.iter().any(|(existing, _)| existing == &name) {
+            continue;
+        }
+        let url = format!("https://github.com/{ISLAND_REPO}/releases/download/{tag}/{encoded}");
+        assets.push((name, url));
+    }
+    assets
+}
+
+/// 从 Release Atom 订阅中读取对应标签的更新说明（不经过 GitHub API）。
+fn fetch_release_notes(tag: &str) -> String {
+    let fetch = || -> Result<String> {
+        let mut response = agent()
+            .get(&format!("https://github.com/{ISLAND_REPO}/releases.atom"))
+            .header("User-Agent", "CitlaliToolbox")
+            .call()
+            .map_err(|error| anyhow!("无法连接到 GitHub: {error}"))?;
+        let xml = response
+            .body_mut()
+            .read_to_string()
+            .map_err(|error| anyhow!("读取响应失败: {error}"))?;
+        Ok(parse_release_notes(&xml, tag))
+    };
+    fetch().unwrap_or_default()
+}
+
+fn parse_release_notes(xml: &str, tag: &str) -> String {
+    let link = format!("/releases/tag/{tag}\"");
+    let open = "<content type=\"html\">";
+    for entry in xml.split("<entry>").skip(1) {
+        let entry = entry.split("</entry>").next().unwrap_or(entry);
+        if !entry.contains(&link) {
+            continue;
+        }
+        let Some(start) = entry.find(open).map(|index| index + open.len()) else {
+            continue;
+        };
+        let Some(end) = entry[start..].find("</content>") else {
+            continue;
+        };
+        let html = unescape_html(&entry[start..start + end]);
+        return html_to_text(&html);
+    }
+    String::new()
+}
+
+fn html_to_text(html: &str) -> String {
+    let mut out = String::new();
+    let mut chars = html.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '<' {
+            out.push(ch);
+            continue;
+        }
+        let mut tag = String::new();
+        for next in chars.by_ref() {
+            if next == '>' {
+                break;
+            }
+            tag.push(next);
+        }
+        let closing = tag.trim_start().starts_with('/');
+        let name = tag
+            .trim_start_matches('/')
+            .trim()
+            .split(|ch: char| ch.is_whitespace() || ch == '/')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match name.as_str() {
+            "li" if !closing => {
+                push_line_break(&mut out);
+                out.push_str("- ");
+            }
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" if !closing => {
+                push_blank_line(&mut out);
+                out.push_str("## ");
+            }
+            "br" | "p" | "div" | "li" | "ul" | "ol" | "h1" | "h2" | "h3" | "h4" | "h5"
+            | "h6" | "blockquote" | "pre" => push_line_break(&mut out),
+            _ => {}
+        }
+    }
+    collapse_lines(&unescape_html(&out))
+}
+
+fn push_line_break(out: &mut String) {
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+}
+
+fn push_blank_line(out: &mut String) {
+    push_line_break(out);
+    if !out.is_empty() && !out.ends_with("\n\n") {
+        out.push('\n');
+    }
+}
+
+fn collapse_lines(input: &str) -> String {
+    let mut lines: Vec<&str> = Vec::new();
+    for line in input.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            let previous = lines.last().copied().unwrap_or("");
+            if !previous.is_empty() && !previous.starts_with("- ") {
+                lines.push("");
+            }
+        } else {
+            lines.push(trimmed);
+        }
+    }
+    while lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+fn unescape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(position) = rest.find('&') {
+        out.push_str(&rest[..position]);
+        rest = &rest[position..];
+        let Some(end) = rest.find(';') else {
+            out.push_str(rest);
+            return out;
+        };
+        let entity = &rest[1..end];
+        let decoded = match entity {
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" | "#39" | "#x27" => Some('\''),
+            "nbsp" => Some(' '),
+            "amp" => Some('&'),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                u32::from_str_radix(&entity[2..], 16).ok().and_then(char::from_u32)
+            }
+            _ if entity.starts_with('#') => {
+                entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+            }
+            _ => None,
+        };
+        if let Some(ch) = decoded {
+            out.push(ch);
+            rest = &rest[end + 1..];
+        } else {
+            out.push('&');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let Ok(value) = u8::from_str_radix(&input[index + 1..index + 3], 16) {
+                out.push(value);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// 检查 CitlaliIsland 最新发布版本。
+pub fn check_island(installed: &str) -> Result<CheckOutcome> {
+    let Some(tag) = latest_release_tag()? else {
         return Ok(CheckOutcome::NoRelease);
     };
-
-    let tag = release.tag_name.trim().to_owned();
     let version = tag.trim_start_matches(['v', 'V']).to_owned();
-    let page_url = if release.html_url.trim().is_empty() {
-        format!("https://github.com/{ISLAND_REPO}/releases/tag/{tag}")
-    } else {
-        release.html_url.clone()
-    };
+    let page_url = format!("{ISLAND_RELEASES_BASE}/tag/{tag}");
 
     if !crate::update::is_newer(installed, &version) {
         return Ok(CheckOutcome::UpToDate { latest: version });
     }
 
-    let assets: Vec<(String, String)> = release
-        .assets
-        .iter()
-        .map(|asset| (asset.name.clone(), asset.browser_download_url.clone()))
-        .collect();
+    let assets = fetch_release_assets(&tag)?;
     let (asset_name, download_url) = match pick_plugin_asset(&assets) {
         Some((name, url)) => (Some(name), Some(url)),
         None => (None, None),
     };
     let manifest_assets = pick_manifest_assets(&assets);
+    let notes = fetch_release_notes(&tag);
 
     Ok(CheckOutcome::Available(ReleaseInfo {
         version,
@@ -253,7 +434,7 @@ pub fn check_island(installed: &str) -> Result<CheckOutcome> {
         asset_name,
         download_url,
         manifest_assets,
-        notes: release.body,
+        notes,
     }))
 }
 
@@ -492,5 +673,69 @@ mod tests {
         assert_eq!(safe_version(""), "latest");
         assert_eq!(safe_plugin_id("island"), "island");
         assert_eq!(safe_plugin_id("../evil"), "evil");
+    }
+
+    #[test]
+    fn parses_assets_from_release_page() {
+        let html = r#"
+            <a href="/yhc0501/CitlaliIsland/releases/download/v0.1.0/CitlaliIsland_0.1.0.dll">dll</a>
+            <a href="/other/repo/releases/download/v0.1.0/other.dll">other</a>
+            <a href="/yhc0501/CitlaliIsland/releases/download/v0.1.0/plugins.json">manifest</a>
+            <a href="/yhc0501/CitlaliIsland/releases/download/v0.1.0/CitlaliIsland_0.1.0.dll">dup</a>
+        "#;
+        let assets = parse_release_assets(html, "v0.1.0");
+        assert_eq!(assets.len(), 2);
+        assert_eq!(assets[0].0, "CitlaliIsland_0.1.0.dll");
+        assert_eq!(
+            assets[0].1,
+            "https://github.com/yhc0501/CitlaliIsland/releases/download/v0.1.0/CitlaliIsland_0.1.0.dll"
+        );
+        assert_eq!(assets[1].0, "plugins.json");
+    }
+
+    #[test]
+    fn parses_notes_from_atom_feed() {
+        let xml = r#"
+            <entry>
+              <link rel="alternate" type="text/html" href="https://github.com/yhc0501/CitlaliIsland/releases/tag/v0.0.9"/>
+              <content type="html">&lt;h2&gt;旧版本&lt;/h2&gt;</content>
+            </entry>
+            <entry>
+              <link rel="alternate" type="text/html" href="https://github.com/yhc0501/CitlaliIsland/releases/tag/v0.1.0"/>
+              <content type="html">&lt;h2&gt;更新内容&lt;/h2&gt;
+&lt;ul&gt;
+&lt;li&gt;fix banner &amp;lt;test&amp;gt;&lt;/li&gt;
+&lt;li&gt;add feature&lt;/li&gt;
+&lt;/ul&gt;</content>
+            </entry>
+        "#;
+        let notes = parse_release_notes(xml, "v0.1.0");
+        assert_eq!(
+            notes,
+            "## 更新内容\n\n- fix banner <test>\n- add feature"
+        );
+        assert_eq!(parse_release_notes(xml, "v9.9.9"), "");
+    }
+
+    #[test]
+    #[ignore = "需要联网，手动运行验证 GitHub 插件更新检测"]
+    fn checks_plugin_release_online() {
+        match check_island("0.0.0").expect("check failed") {
+            CheckOutcome::Available(info) => {
+                assert!(!info.version.is_empty());
+                assert!(info.download_url.is_some());
+                assert!(info
+                    .manifest_assets
+                    .iter()
+                    .any(|(name, _)| name == "plugins.json"));
+                assert!(info.notes.contains("更新内容"));
+            }
+            CheckOutcome::UpToDate { .. } => panic!("expected available release"),
+            CheckOutcome::NoRelease => panic!("expected release"),
+        }
+        assert!(matches!(
+            check_island("999.0.0").expect("check failed"),
+            CheckOutcome::UpToDate { .. }
+        ));
     }
 }
