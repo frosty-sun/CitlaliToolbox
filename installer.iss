@@ -18,7 +18,11 @@ AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 DefaultDirName={autopf}\{#MyAppShortName}
 DefaultGroupName={#MyAppName}
-UsePreviousAppDir=no
+; 更新时自动沿用上次安装目录并跳过目录选择页；首次安装才显示目录选择页
+UsePreviousAppDir=yes
+DisableDirPage=auto
+; 不弹出「文件夹已存在」确认框，直接覆盖安装
+DirExistsWarning=no
 UsePreviousGroup=no
 AllowNoIcons=yes
 OutputDir=dist
