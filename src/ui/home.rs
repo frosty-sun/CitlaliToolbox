@@ -8,6 +8,7 @@ use gpui_kit::*;
 use crate::gacha::metadata::Metadata;
 use crate::home::HomeData;
 use crate::win::game;
+use crate::win::game_install;
 use crate::win::game_update::{self, GameUpdateCheck, ProgressSnapshot};
 use crate::win::system;
 
@@ -51,6 +52,9 @@ pub(super) struct HomeState {
     /// 是否正在执行预下载 / 更新 / 合并任务（界面侧立即置位，避免重复点击）
     pub(super) game_update_action: bool,
     pub(super) game_update_progress: ProgressSnapshot,
+    /// 安装游戏状态与进度
+    pub(super) install_action: bool,
+    pub(super) install_progress: ProgressSnapshot,
 }
 
 struct HeroInfo {
@@ -335,13 +339,18 @@ impl AppView {
 
     /// 定时轮询后台更新进度，返回界面是否需要刷新。
     pub(super) fn sync_game_update_progress(&mut self) -> bool {
+        let mut changed = false;
         let snapshot = game_update::progress();
         if snapshot != self.home.game_update_progress {
             self.home.game_update_progress = snapshot;
-            true
-        } else {
-            false
+            changed = true;
         }
+        let install = game_install::progress();
+        if install != self.home.install_progress {
+            self.home.install_progress = install;
+            changed = true;
+        }
+        changed
     }
 
     fn open_external_link(&mut self, url: &str) {

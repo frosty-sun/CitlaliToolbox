@@ -1,6 +1,9 @@
 mod convert;
+pub mod dialog;
 pub mod helper;
 pub mod game;
+pub mod game_install;
 pub mod game_update;
 pub mod island;
 pub mod system;
+pub mod webview;

@@ -239,6 +239,48 @@ impl AppView {
         .detach();
     }
 
+    fn start_web_login(&mut self, cx: &mut Context<Self>) {
+        self.account.login_epoch += 1;
+        let epoch = self.account.login_epoch;
+        self.account.login_busy = true;
+        self.account.qr_login = None;
+        self.account.show_cookie_input = false;
+        self.account.login_status = "正在打开米游社网页登录…".to_owned();
+        self.notice = self.account.login_status.clone();
+        cx.notify();
+
+        let data_dir = self.data_dir();
+        cx.spawn(async move |this, cx| {
+            let dir = data_dir.join("WebView2Login");
+            let cookies = cx
+                .background_spawn(async move {
+                    crate::win::webview::login(&dir, Duration::from_secs(300))
+                })
+                .await;
+            let result = match cookies {
+                Ok(cookies) => cx
+                    .background_spawn(async move { hoyolab::login_from_web_cookies(&cookies) })
+                    .await,
+                Err(error) => Err(error),
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.account.login_epoch != epoch {
+                    return;
+                }
+                match result {
+                    Ok(user) => this.apply_user_login(user, cx),
+                    Err(error) => {
+                        this.account.login_busy = false;
+                        this.account.login_status = format!("网页登录失败: {error}");
+                        this.notice = this.account.login_status.clone();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn cancel_qr_login(&mut self, cx: &mut Context<Self>) {
         self.account.login_epoch += 1;
         self.account.login_busy = false;
@@ -662,6 +704,19 @@ impl AppView {
                             .disabled(self.account.login_busy)
                             .on_click(move |_, _, cx| {
                                 view_qr.update(cx, |this, cx| this.start_qr_login(cx));
+                            }),
+                    )
+                    .child(
+                        Button::new("account-web-login")
+                            .label("网页登录")
+                            .icon(IconName::Globe)
+                            .outline()
+                            .disabled(self.account.login_busy)
+                            .on_click({
+                                let view_web = view.clone();
+                                move |_, _, cx| {
+                                    view_web.update(cx, |this, cx| this.start_web_login(cx));
+                                }
                             }),
                     )
                     .child(

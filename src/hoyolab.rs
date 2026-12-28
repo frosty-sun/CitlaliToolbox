@@ -983,3 +983,195 @@ mod tests {
         assert_eq!(parts[2].len(), 32);
     }
 }
+
+/// 网页登录得到的 Cookie 键值对登录：兼容 `cookie_token` / `ltoken` / `stoken`。
+///
+/// 网页登录只提供 `cookie_token`、`ltoken`、`account_id` 等字段，没有 `stoken`。
+/// 这里直接用这些 Cookie 获取昵称与角色列表，并把 `cookie_token` / `ltoken` 保存到
+/// `HostedUser` 中，后续的签到、便笺与祈愿查询都基于这些凭据。
+pub fn login_from_web_cookies(cookies: &HashMap<String, String>) -> Result<HostedUser> {
+    let get = |keys: &[&str]| -> String {
+        keys.iter()
+            .find_map(|key| {
+                cookies
+                    .get(*key)
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty())
+            })
+            .unwrap_or_default()
+    };
+
+    let aid = get(&["account_id", "account_id_v2", "ltuid", "ltuid_v2", "stuid"]);
+    let mid = get(&["account_mid_v2", "ltmid_v2", "mid", "account_id", "ltuid"]);
+    let cookie_token = get(&["cookie_token", "cookie_token_v2"]);
+    let ltoken = get(&["ltoken", "ltoken_v2"]);
+    let stoken = get(&["stoken", "stoken_v2"]);
+
+    if aid.is_empty() {
+        bail!("网页登录未返回账号信息，请重试");
+    }
+    if cookie_token.is_empty() && ltoken.is_empty() && stoken.is_empty() {
+        bail!("网页登录未返回登录凭据，请重试");
+    }
+
+    // 优先用 cookie_token 组请求角色列表（网页登录的常规路径）。
+    let cookie = {
+        let mut parts = Vec::new();
+        if !cookie_token.is_empty() {
+            let v2 = cookies.contains_key("cookie_token_v2");
+            parts.push(format!(
+                "{}={}",
+                if v2 { "cookie_token_v2" } else { "cookie_token" },
+                cookie_token
+            ));
+            parts.push(format!(
+                "{}={}",
+                if v2 { "account_id_v2" } else { "account_id" },
+                aid
+            ));
+            if v2 && !mid.is_empty() {
+                parts.push(format!("account_mid_v2={mid}"));
+            }
+            if !ltoken.is_empty() {
+                let l2 = cookies.contains_key("ltoken_v2");
+                parts.push(format!(
+                    "{}={}",
+                    if l2 { "ltoken_v2" } else { "ltoken" },
+                    ltoken
+                ));
+                parts.push(format!(
+                    "{}={}",
+                    if l2 { "ltuid_v2" } else { "ltuid" },
+                    aid
+                ));
+                if l2 && !mid.is_empty() {
+                    parts.push(format!("ltmid_v2={mid}"));
+                }
+            }
+        } else if !ltoken.is_empty() {
+            let l2 = cookies.contains_key("ltoken_v2");
+            parts.push(format!(
+                "{}={}",
+                if l2 { "ltoken_v2" } else { "ltoken" },
+                ltoken
+            ));
+            parts.push(format!(
+                "{}={}",
+                if l2 { "ltuid_v2" } else { "ltuid" },
+                aid
+            ));
+            if l2 && !mid.is_empty() {
+                parts.push(format!("ltmid_v2={mid}"));
+            }
+        } else {
+            parts.push(format!("stoken={stoken}; mid={mid}; stuid={aid}"));
+        }
+        parts.join("; ")
+    };
+
+    // getUserGameRolesByCookie 使用 x4 盐值，与 stoken 接口的 k2 不同。
+    let ds = ds_gen2("xV8v4Qu54lUKrEYFZkJhB8cuoh9NXmz9", false, "", "game_biz=hk4e_cn");
+    let headers = [
+        (
+            "User-Agent",
+            "Mozilla/5.0 (Linux; Android 12; Unspecified Device) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/103.0.5060.129 Mobile Safari/537.36 miHoYoBBS/2.93.1",
+        ),
+        ("Accept", "application/json"),
+        ("x-rpc-app_version", "2.93.1"),
+        ("x-rpc-client_type", "5"),
+        ("x-rpc-device_id", device_id_36()),
+        ("Cookie", cookie.as_str()),
+        ("Referer", "https://act.mihoyo.com/"),
+        ("Origin", "https://act.mihoyo.com"),
+        ("DS", &ds),
+    ];
+    let url = "https://api-takumi.mihoyo.com/binding/api/getUserGameRolesByCookie?game_biz=hk4e_cn";
+    let value = request_json("GET", url, &headers, None).context("获取角色列表失败")?;
+    let retcode = value.get("retcode").and_then(Value::as_i64).unwrap_or(-1);
+    if retcode != 0 {
+        let message = value
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("未知错误");
+        bail!("登录状态无效: {message} (retcode={retcode})");
+    }
+    let data = value.get("data").unwrap_or(&Value::Null);
+    let mut roles = Vec::new();
+    if let Some(list) = data.get("list").and_then(Value::as_array) {
+        for item in list {
+            let game_uid = json_text(item.get("game_uid"));
+            let region = json_text(item.get("region"));
+            if game_uid.is_empty() || !valid_region(&region) {
+                continue;
+            }
+            roles.push(GameRole {
+                game_uid,
+                region,
+                nickname: json_text(item.get("nickname")),
+                level: json_i64(item.get("level")) as i32,
+                region_name: json_text(item.get("region_name")),
+                is_chosen: item
+                    .get("is_chosen")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                game_biz: json_text(item.get("game_biz")),
+            });
+        }
+    }
+
+    let mut user = HostedUser {
+        mid,
+        aid,
+        stoken,
+        ltoken,
+        cookie_token,
+        nickname: String::new(),
+        is_oversea: roles.iter().any(|role| role.is_oversea()),
+        roles,
+    };
+    if let Ok(nickname) = fetch_nickname_from_cookies(cookies, &user) {
+        user.nickname = nickname;
+    }
+    if user.nickname.is_empty() {
+        user.nickname = format!("米游社用户 {}", user.mid);
+    }
+    Ok(user)
+}
+
+fn fetch_nickname_from_cookies(
+    cookies: &HashMap<String, String>,
+    user: &HostedUser,
+) -> Result<String> {
+    let url = format!("{ENDPOINT_USER_FULL_INFO}?uid={}", user.aid);
+    let ds = ds_gen1(SALT_K2, true);
+    let cookie = if !user.cookie_token.is_empty() {
+        cookie_token_cookie(user)
+    } else if !user.ltoken.is_empty() {
+        ltoken_cookie(user)
+    } else if !cookies.is_empty() {
+        cookies
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    } else {
+        stoken_cookie(user)
+    };
+    let headers = [
+        ("User-Agent", UA_MOBILE),
+        ("Accept", "application/json"),
+        ("x-rpc-app_version", APP_VERSION),
+        ("x-rpc-client_type", "2"),
+        ("x-rpc-device_id", device_id_36()),
+        ("Cookie", cookie.as_str()),
+        ("Referer", "https://bbs.mihoyo.com/"),
+        ("DS", &ds),
+    ];
+    let value = request_json("GET", &url, &headers, None)?;
+    let data = check_retcode(&value)?;
+    let nickname = json_text(data.get("user_info").and_then(|info| info.get("nickname")));
+    if nickname.is_empty() {
+        bail!("未获取到昵称");
+    }
+    Ok(nickname)
+}

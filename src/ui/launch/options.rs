@@ -492,6 +492,7 @@ impl AppView {
                     )),
             )
             .child(self.render_launch_linkage_card(view, p))
+            .child(self.render_install_game_card(view, p))
             .into_any_element()
     }
 }

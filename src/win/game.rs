@@ -242,7 +242,7 @@ fn extract_zip(zip_path: &Path, target_dir: &Path) -> Result<()> {
 
 /// 切换区服前确保游戏目录中的渠道 SDK 与目标区服一致。
 /// 国服官方与 B 站使用相同的游戏资源，但 B 站需要额外的渠道 SDK。
-fn ensure_channel_sdk(data_dir: &Path, game_dir: &Path, scheme: &Scheme) -> Result<()> {
+pub fn ensure_channel_sdk(data_dir: &Path, game_dir: &Path, scheme: &Scheme) -> Result<()> {
     let delete_sdk_files = |game_dir: &Path| {
         for data_dir_name in ["YuanShen_Data", "GenshinImpact_Data"] {
             let plugins = game_dir.join(data_dir_name).join("Plugins");
@@ -798,7 +798,7 @@ pub fn launch_game(
     let external_plugins: Vec<&'static plugins::PluginManifest> = enabled_plugins
         .iter()
         .copied()
-        .filter(|manifest| matches!(manifest.bind, plugins::PluginBind::ExternalIni { .. }))
+        .filter(|manifest| manifest.bind.is_external())
         .collect();
     let use_helper = needs_island || !external_plugins.is_empty();
 
@@ -853,17 +853,38 @@ pub fn launch_game(
                 .ok_or_else(|| anyhow!("无效的插件目录路径"))?
                 .to_path_buf();
             for manifest in &external_plugins {
-                let plugins::PluginBind::ExternalIni { dll, subdir, .. } = &manifest.bind else {
-                    continue;
+                let (dll, subdir) = match &manifest.bind {
+                    plugins::PluginBind::ExternalIni { dll, subdir, .. } => {
+                        (dll.clone(), subdir.clone())
+                    }
+                    plugins::PluginBind::ExternalJson { dll, subdir, .. } => {
+                        (dll.clone(), subdir.clone())
+                    }
+                    _ => continue,
                 };
-                let plugin_dir = if subdir.trim().is_empty() {
-                    content_root.clone()
-                } else {
-                    content_root.join(subdir.trim())
+                let external_dir = manifest.bind.external_dir().map(str::trim).filter(|name| !name.is_empty());
+                let plugin_dir = match external_dir {
+                    Some(name) => data_dir.join("plugins").join(name),
+                    None if subdir.trim().is_empty() => content_root.clone(),
+                    None => content_root.join(subdir.trim()),
                 };
-                plugins::write_external_ini(manifest, plugins_map, &plugin_dir)
-                    .with_context(|| format!("写入 {} 插件配置失败", manifest.name))?;
-                let dll_path = plugin_dir.join(dll);
+                match &manifest.bind {
+                    plugins::PluginBind::ExternalJson { .. } => {
+                        plugins::write_external_json(manifest, plugins_map, &plugin_dir)
+                            .with_context(|| format!("写入 {} 插件配置失败", manifest.name))?;
+                    }
+                    _ if external_dir.is_some() => {
+                        // 外部导入插件保留其原始 config.ini（含未知配置项），只更新清单里的值。
+                        let ini_path = plugin_dir.join("config.ini");
+                        plugins::external::patch_ini_values(manifest, plugins_map, &ini_path)
+                            .with_context(|| format!("写入 {} 插件配置失败", manifest.name))?;
+                    }
+                    _ => {
+                        plugins::write_external_ini(manifest, plugins_map, &plugin_dir)
+                            .with_context(|| format!("写入 {} 插件配置失败", manifest.name))?;
+                    }
+                }
+                let dll_path = plugin_dir.join(&dll);
                 let dll_path_text = dll_path.to_string_lossy().into_owned();
                 let load_name = if subdir.trim().is_empty() {
                     dll.clone()

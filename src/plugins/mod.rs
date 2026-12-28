@@ -3,6 +3,7 @@
 //! 每个插件用一份 JSON 清单声明自己有哪些配置项，工具箱只根据清单渲染界面、
 //! 保存键值配置，并在启动游戏时按插件绑定的方式下发（共享内存控制块 + JSON 文件 / 第三方 INI）。
 
+pub mod external;
 pub mod update;
 
 use std::collections::HashMap;
@@ -92,7 +93,45 @@ pub enum PluginBind {
         version: String,
         #[serde(default)]
         game_version: String,
+        /// 外部导入的插件目录名（位于 `{数据目录}/plugins/<dir>/`），为空表示内置投递插件。
+        #[serde(default)]
+        dir: Option<String>,
     },
+    /// 原生 JSON 插件：启动前由工具箱写入 config.json（`{"values": {...}}`）并通过 helper 注入 DLL。
+    ExternalJson {
+        dll: String,
+        #[serde(default)]
+        subdir: String,
+        #[serde(default = "default_config_file")]
+        config_file: String,
+        /// 外部导入的插件目录名（位于 `{数据目录}/plugins/<dir>/`）。
+        #[serde(default)]
+        dir: Option<String>,
+    },
+}
+
+fn default_config_file() -> String {
+    "config.json".to_owned()
+}
+
+impl PluginBind {
+    /// 外部导入的插件目录名（`{数据目录}/plugins/<dir>/`）。
+    pub fn external_dir(&self) -> Option<&str> {
+        match self {
+            PluginBind::ExternalIni { dir, .. } | PluginBind::ExternalJson { dir, .. } => {
+                dir.as_deref()
+            }
+            _ => None,
+        }
+    }
+
+    /// 是否为通过 helper 注入的外部 DLL 插件。
+    pub fn is_external(&self) -> bool {
+        matches!(
+            self,
+            PluginBind::ExternalIni { .. } | PluginBind::ExternalJson { .. }
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,6 +246,9 @@ impl PluginRegistry {
                 Ok(manifest) => match registry.manifests.iter_mut().find(|item| item.id == manifest.id)
                 {
                     Some(existing) => *existing = manifest,
+                    None if manifest.bind.is_external() => {
+                        registry.manifests.push(manifest);
+                    }
                     None => eprintln!(
                         "忽略未内置的插件清单 {}（id={}）",
                         manifest_path.display(),
@@ -519,6 +561,64 @@ pub fn write_external_ini(
     let path = dir.join("config.ini");
     let tmp = path.with_extension("ini.tmp");
     fs::write(&tmp, out).with_context(|| format!("写入 {} 失败", tmp.display()))?;
+    if path.exists() {
+        let _ = fs::remove_file(&path);
+    }
+    fs::rename(&tmp, &path).with_context(|| format!("替换 {} 失败", path.display()))?;
+    Ok(())
+}
+
+/// 将原生 JSON 插件的配置项写入 `<dir>/<config_file>`。
+///
+/// 文件结构为 `{"values": {键名: 值}}`，与 CitlaliIsland 的 `island-config.json` 一致。
+/// 若目标文件已存在，保留其中未在清单声明的键与其余顶层字段。
+pub fn write_external_json(
+    manifest: &PluginManifest,
+    plugins: &PluginMap,
+    dir: &Path,
+) -> Result<()> {
+    let PluginBind::ExternalJson { config_file, .. } = &manifest.bind else {
+        return Ok(());
+    };
+    let file_name = if config_file.trim().is_empty() {
+        "config.json"
+    } else {
+        config_file.trim()
+    };
+    if file_name.contains(['/', '\\']) || file_name.contains("..") {
+        anyhow::bail!("无效的 JSON 配置文件名: {file_name}");
+    }
+    fs::create_dir_all(dir)
+        .with_context(|| format!("创建插件配置目录失败: {}", dir.display()))?;
+    let path = dir.join(file_name);
+    let existing = fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.as_object().cloned());
+    // 既有配置使用 `{"values": {...}}` 时只更新 values；扁平配置则原地更新顶层键。
+    let nested = existing
+        .as_ref()
+        .map(|root| root.get("values").map(Value::is_object).unwrap_or(false))
+        .unwrap_or(true);
+    let mut root = existing.unwrap_or_default();
+    if nested {
+        let mut values = root
+            .get("values")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        for item in &manifest.items {
+            values.insert(item.key.clone(), value_of(plugins, &manifest.id, &item.key));
+        }
+        root.insert("values".to_owned(), Value::Object(values));
+    } else {
+        for item in &manifest.items {
+            root.insert(item.key.clone(), value_of(plugins, &manifest.id, &item.key));
+        }
+    }
+    let text = serde_json::to_string_pretty(&Value::Object(root))?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, text).with_context(|| format!("写入 {} 失败", tmp.display()))?;
     if path.exists() {
         let _ = fs::remove_file(&path);
     }

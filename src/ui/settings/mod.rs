@@ -152,6 +152,19 @@ impl AppView {
                     )
                     .child(
                         card(p)
+                            .child(title("系统托盘", p))
+                            .child(config_switch(
+                                "settings-minimize-to-tray",
+                                "关闭窗口时收进托盘",
+                                "托盘右键菜单提供启动游戏、显示主页面、设置与退出",
+                                self.config.minimize_to_tray,
+                                view,
+                                |config| &mut config.minimize_to_tray,
+                                p,
+                            )),
+                    )
+                    .child(
+                        card(p)
                             .child(title("米游社签到", p))
                             .child(config_switch(
                                 "settings-auto-sign-in",

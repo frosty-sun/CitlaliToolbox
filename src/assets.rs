@@ -5,10 +5,11 @@
 
 pub const HELPER_EXE: &[u8] = include_bytes!("../assets/content_delivery/CitlaliHelper.exe");
 pub const ISLAND_DLL: &[u8] =
-    include_bytes!("../assets/content_delivery/CitlaliIsland_0.1.0.dll");
-pub const ISLAND_VERSION: &str = "0.1.0";
+    include_bytes!("../assets/content_delivery/CitlaliIsland_0.1.1.dll");
+pub const ISLAND_VERSION: &str = "0.1.1";
 pub const DISPLAY_CD_DLL: &[u8] =
     include_bytes!("../assets/content_delivery/DisplayCD.dll");
 pub const DISPLAY_CD_VERSION: &str = "1.1.8";
 pub const METADATA_JSON: &[u8] = include_bytes!("../assets/metadata/genshin_metadata.json");
 pub const APP_LOGO_PNG: &[u8] = include_bytes!("../assets/icons/InAppLogo.png");
+pub const APP_ICON_ICO: &[u8] = include_bytes!("../assets/icons/CitlaliToolbox.ico");

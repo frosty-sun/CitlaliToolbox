@@ -307,10 +307,10 @@ impl Drop for OpGuard {
     }
 }
 
-struct Reporter;
+pub(crate) struct Reporter;
 
 impl Reporter {
-    fn stage(&self, stage: &str, message: impl Into<String>) {
+    pub(crate) fn stage(&self, stage: &str, message: impl Into<String>) {
         if let Ok(mut guard) = progress_cell().lock() {
             guard.busy = true;
             guard.stage = stage.to_owned();
@@ -321,7 +321,7 @@ impl Reporter {
         }
     }
 
-    fn bytes(&self, stage: &str, message: impl Into<String>, done: u64, total: u64) {
+    pub(crate) fn bytes(&self, stage: &str, message: impl Into<String>, done: u64, total: u64) {
         if let Ok(mut guard) = progress_cell().lock() {
             guard.busy = true;
             guard.stage = stage.to_owned();
@@ -336,7 +336,7 @@ impl Reporter {
         }
     }
 
-    fn file(&self, stage: &str, message: impl Into<String>, done: usize, total: usize) {
+    pub(crate) fn file(&self, stage: &str, message: impl Into<String>, done: usize, total: usize) {
         if let Ok(mut guard) = progress_cell().lock() {
             guard.busy = true;
             guard.stage = stage.to_owned();
@@ -759,7 +759,7 @@ fn fetch_local_manifests(
 // 哈希、路径与区块
 // ---------------------------------------------------------------------------
 
-fn md5_hex_bytes(data: &[u8]) -> String {
+pub(crate) fn md5_hex_bytes(data: &[u8]) -> String {
     let mut hasher = Md5::new();
     hasher.update(data);
     hasher
@@ -1502,7 +1502,7 @@ fn collect_needed_chunks(ops: &[AssetOp]) -> HashMap<String, DownloadChunk> {
 // 区块缓存与下载
 // ---------------------------------------------------------------------------
 
-fn human_size(bytes: u64) -> String {
+pub(crate) fn human_size(bytes: u64) -> String {
     if bytes >= 1024 * 1024 * 1024 {
         format!("{:.2} GB", bytes as f64 / 1_073_741_824.0)
     } else if bytes >= 1024 * 1024 {
@@ -1512,7 +1512,7 @@ fn human_size(bytes: u64) -> String {
     }
 }
 
-fn ensure_free_space(path: &Path, download_bytes: u64) -> Result<()> {
+pub(crate) fn ensure_free_space(path: &Path, download_bytes: u64) -> Result<()> {
     if download_bytes == 0 {
         return Ok(());
     }

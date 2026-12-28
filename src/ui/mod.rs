@@ -34,6 +34,8 @@ use self::sign::SignState;
 use self::theme::{gradient, palette, ui_font, Palette};
 use self::widgets::icon_tile;
 
+mod tray;
+
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Home,
@@ -61,6 +63,10 @@ pub struct AppView {
     plugin_update: PluginUpdateState,
     /// 当前生效的内置插件版本（含已下载更新的版本）
     plugin_installed: String,
+    /// 系统托盘与窗口控制
+    tray: Option<tray::TrayHandle>,
+    window_hwnd: isize,
+    quitting: bool,
 }
 
 impl AppView {
@@ -111,9 +117,13 @@ impl AppView {
             update_prompt: false,
             plugin_update: PluginUpdateState::default(),
             plugin_installed,
+            tray: None,
+            window_hwnd: hwnd_of(window).unwrap_or(0),
+            quitting: false,
         };
 
         this.bind_launch_inputs(window, cx);
+        this.setup_tray_and_close(window, cx);
 
         if this.notice.is_empty() {
             if !this.elevated {
@@ -140,6 +150,7 @@ impl AppView {
                 .timer(Duration::from_millis(400))
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.handle_tray_events(cx);
                 let mut changed = this.launch.sync_game_status();
                 if this.sync_game_update_progress() {
                     changed = true;
@@ -157,6 +168,59 @@ impl AppView {
         this
     }
 
+    fn setup_tray_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            let minimize = weak
+                .read_with(cx, |this, _| this.config.minimize_to_tray && !this.quitting)
+                .unwrap_or(false);
+            if minimize {
+                hide_window(window);
+                false
+            } else {
+                true
+            }
+        });
+        self.tray = tray::spawn(crate::assets::APP_ICON_ICO, crate::paths::APP_NAME);
+        if let Some(tray) = &self.tray {
+            let _ = tray;
+        }
+    }
+
+    fn handle_tray_events(&mut self, cx: &mut Context<Self>) {
+        let Some(tray) = &self.tray else { return };
+        let mut events = Vec::new();
+        while let Some(event) = tray.try_recv() {
+            events.push(event);
+        }
+        if events.is_empty() {
+            return;
+        }
+        let hwnd = self.window_hwnd;
+        for event in events {
+            match event {
+                tray::TrayEvent::Show => {
+                    show_hwnd(hwnd);
+                }
+                tray::TrayEvent::Settings => {
+                    show_hwnd(hwnd);
+                    self.page = Page::Settings;
+                    cx.notify();
+                }
+                tray::TrayEvent::Launch => {
+                    show_hwnd(hwnd);
+                    self.do_launch(cx);
+                    cx.notify();
+                }
+                tray::TrayEvent::Quit => {
+                    self.quitting = true;
+                    cx.quit();
+                    return;
+                }
+            }
+        }
+    }
+
     fn data_dir(&self) -> PathBuf {
         self.config.resolved_data_dir()
     }
@@ -170,6 +234,39 @@ impl AppView {
         if let Err(error) = self.config.save() {
             self.notice = format!("保存配置失败: {error}");
         }
+    }
+}
+
+fn hwnd_of(window: &Window) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
+fn hide_window(window: &Window) {
+    if let Some(hwnd) = hwnd_of(window) {
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(
+                hwnd as _,
+                windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE,
+            );
+        }
+    }
+}
+
+fn show_hwnd(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+        };
+        ShowWindow(hwnd as _, SW_SHOW);
+        ShowWindow(hwnd as _, SW_RESTORE);
+        SetForegroundWindow(hwnd as _);
     }
 }
 

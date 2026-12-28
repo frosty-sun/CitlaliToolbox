@@ -7,48 +7,282 @@
   "author": "Citlali",
   "icon": "zap",
   "default_enabled": false,
-  "bind": { "kind": "island_shm" },
-  "update": { "repo": "yhc0501/CitlaliIsland" },
+  "bind": {
+    "kind": "island_shm"
+  },
+  "update": {
+    "repo": "yhc0501/CitlaliIsland"
+  },
   "groups": [
-    { "id": "render", "title": "渲染" },
-    { "id": "fps", "title": "帧率" },
-    { "id": "behavior", "title": "行为" },
-    { "id": "resin", "title": "副本奖励" }
+    {
+      "id": "render",
+      "title": "渲染"
+    },
+    {
+      "id": "fps",
+      "title": "帧率"
+    },
+    {
+      "id": "behavior",
+      "title": "行为"
+    },
+    {
+      "id": "resin",
+      "title": "副本奖励"
+    }
   ],
   "items": [
-    { "key": "fov_enabled", "label": "视野", "type": "bool", "default": true, "group": "render" },
-    { "key": "target_fov", "label": "调整视野", "type": "number", "default": 45.0, "min": 20, "max": 120, "step": 5, "unit": "°", "decimals": 0, "group": "render" },
-    { "key": "disable_player_perspective", "label": "反角色虚化", "type": "bool", "default": true, "group": "render" },
-    { "key": "disable_player_dive_mosaic", "label": "移除水下马赛克", "type": "bool", "default": false, "group": "render" },
-    { "key": "disable_fog", "label": "移除迷雾", "type": "bool", "default": false, "group": "render" },
-    { "key": "hide_grass", "label": "隐藏草地", "type": "bool", "default": false, "group": "render" },
-    { "key": "disable_show_damage_text", "label": "移除战斗伤害跳字", "type": "bool", "default": false, "group": "render" },
-    { "key": "disable_event_camera_move", "label": "移除元素爆发镜头特写", "type": "bool", "default": false, "group": "render" },
-
-    { "key": "fps_enabled", "label": "帧率", "type": "bool", "default": true, "group": "fps" },
-    { "key": "target_fps", "label": "目标帧率", "type": "number", "default": 60, "min": 1, "max": 1000, "step": 5, "unit": " FPS", "decimals": 0, "group": "fps" },
-    { "key": "background_fps_enabled", "label": "后台限帧", "type": "bool", "default": false, "group": "fps" },
-    { "key": "background_fps", "label": "后台目标帧率", "type": "number", "default": 3, "min": 1, "max": 120, "step": 1, "unit": " FPS", "decimals": 0, "group": "fps" },
-
-    { "key": "hide_quest_banner", "label": "关闭地图横幅", "type": "bool", "default": false, "group": "behavior" },
-    { "key": "display_paimon", "label": "显示派蒙", "type": "bool", "default": false, "group": "behavior" },
-    { "key": "hide_player_info", "label": "隐藏玩家信息", "type": "bool", "default": false, "group": "behavior" },
-    { "key": "fast_skip_talk", "label": "移除对话跳过冷却", "type": "bool", "default": false, "group": "behavior" },
-    { "key": "remove_open_team_progress", "label": "移除队伍配置进度条", "type": "bool", "default": false, "group": "behavior" },
-    { "key": "enable_in_level_clock_page_speed_up", "label": "移除调整时间动画", "type": "bool", "default": false, "group": "behavior" },
-    { "key": "gamepad_hot_switch_enabled", "label": "手柄热切换", "type": "bool", "default": false, "group": "behavior" },
-    { "key": "redirect_combine_entry", "label": "重定向合成", "type": "bool", "default": false, "group": "behavior" },
-    { "key": "combine_menu_hotkey", "label": "合成台快捷键", "type": "hotkey", "default": 0, "group": "behavior" },
-    { "key": "artifact_lock_hotkey", "label": "圣遗物锁定快捷键", "type": "hotkey", "default": 0, "group": "behavior" },
-    { "key": "redirect_catherine", "label": "凯瑟琳重定向", "type": "bool", "default": false, "group": "behavior" },
-    { "key": "weak_map_check", "label": "允许在秘境中打开地图", "type": "bool", "default": false, "group": "behavior" },
-    { "key": "legacy_paimon_menu", "label": "旧版派蒙菜单", "type": "bool", "default": false, "group": "behavior" },
-    { "key": "debug_mode", "label": "调试模式", "type": "bool", "default": false, "group": "behavior" },
-
-    { "key": "resin_original", "label": "使用原粹树脂领取奖励", "type": "bool", "default": true, "group": "resin" },
-    { "key": "resin_primogem", "label": "使用原石领取奖励", "type": "bool", "default": true, "group": "resin" },
-    { "key": "resin_fragile", "label": "使用脆弱树脂领取奖励", "type": "bool", "default": true, "group": "resin" },
-    { "key": "resin_transient", "label": "使用须臾树脂领取奖励", "type": "bool", "default": true, "group": "resin" },
-    { "key": "resin_condensed", "label": "使用浓缩树脂领取奖励", "type": "bool", "default": true, "group": "resin" }
+    {
+      "key": "fov_enabled",
+      "label": "视野",
+      "type": "bool",
+      "default": true,
+      "group": "render"
+    },
+    {
+      "key": "target_fov",
+      "label": "调整视野",
+      "type": "number",
+      "default": 45.0,
+      "min": 20,
+      "max": 120,
+      "step": 5,
+      "unit": "°",
+      "decimals": 0,
+      "group": "render"
+    },
+    {
+      "key": "disable_player_perspective",
+      "label": "反角色虚化",
+      "type": "bool",
+      "default": true,
+      "group": "render"
+    },
+    {
+      "key": "disable_player_dive_mosaic",
+      "label": "移除水下马赛克",
+      "type": "bool",
+      "default": false,
+      "group": "render"
+    },
+    {
+      "key": "disable_fog",
+      "label": "移除迷雾",
+      "type": "bool",
+      "default": false,
+      "group": "render"
+    },
+    {
+      "key": "hide_grass",
+      "label": "隐藏草地",
+      "type": "bool",
+      "default": false,
+      "group": "render"
+    },
+    {
+      "key": "disable_show_damage_text",
+      "label": "移除战斗伤害跳字",
+      "type": "bool",
+      "default": false,
+      "group": "render"
+    },
+    {
+      "key": "disable_event_camera_move",
+      "label": "移除元素爆发镜头特写",
+      "type": "bool",
+      "default": false,
+      "group": "render"
+    },
+    {
+      "key": "fps_enabled",
+      "label": "帧率",
+      "type": "bool",
+      "default": true,
+      "group": "fps"
+    },
+    {
+      "key": "target_fps",
+      "label": "目标帧率",
+      "type": "number",
+      "default": 60,
+      "min": 1,
+      "max": 1000,
+      "step": 5,
+      "unit": " FPS",
+      "decimals": 0,
+      "group": "fps"
+    },
+    {
+      "key": "background_fps_enabled",
+      "label": "后台限帧",
+      "type": "bool",
+      "default": false,
+      "group": "fps"
+    },
+    {
+      "key": "background_fps",
+      "label": "后台目标帧率",
+      "type": "number",
+      "default": 3,
+      "min": 1,
+      "max": 120,
+      "step": 1,
+      "unit": " FPS",
+      "decimals": 0,
+      "group": "fps"
+    },
+    {
+      "key": "hide_quest_banner",
+      "label": "关闭地图横幅",
+      "type": "bool",
+      "default": false,
+      "group": "behavior"
+    },
+    {
+      "key": "display_paimon",
+      "label": "显示派蒙",
+      "type": "bool",
+      "default": false,
+      "group": "behavior"
+    },
+    {
+      "key": "hide_player_info",
+      "label": "隐藏玩家信息",
+      "type": "bool",
+      "default": false,
+      "group": "behavior"
+    },
+    {
+      "key": "enable_custom_uid_text",
+      "label": "自定义右下角 UID 文本",
+      "type": "bool",
+      "default": false,
+      "group": "behavior"
+    },
+    {
+      "key": "custom_uid_text",
+      "label": "UID 位置显示文本",
+      "type": "text",
+      "default": "旅行者",
+      "group": "behavior",
+      "wide": true,
+      "desc": "开启后替换画面右下角 UID 文本，留空保持原样",
+      "placeholder": "例如：旅行者",
+      "visible_when": {
+        "enable_custom_uid_text": true
+      }
+    },
+    {
+      "key": "fast_skip_talk",
+      "label": "移除对话跳过冷却",
+      "type": "bool",
+      "default": false,
+      "group": "behavior"
+    },
+    {
+      "key": "remove_open_team_progress",
+      "label": "移除队伍配置进度条",
+      "type": "bool",
+      "default": false,
+      "group": "behavior"
+    },
+    {
+      "key": "enable_in_level_clock_page_speed_up",
+      "label": "移除调整时间动画",
+      "type": "bool",
+      "default": false,
+      "group": "behavior"
+    },
+    {
+      "key": "gamepad_hot_switch_enabled",
+      "label": "手柄热切换",
+      "type": "bool",
+      "default": false,
+      "group": "behavior"
+    },
+    {
+      "key": "redirect_combine_entry",
+      "label": "重定向合成",
+      "type": "bool",
+      "default": false,
+      "group": "behavior"
+    },
+    {
+      "key": "combine_menu_hotkey",
+      "label": "合成台快捷键",
+      "type": "hotkey",
+      "default": 0,
+      "group": "behavior"
+    },
+    {
+      "key": "artifact_lock_hotkey",
+      "label": "圣遗物锁定快捷键",
+      "type": "hotkey",
+      "default": 0,
+      "group": "behavior"
+    },
+    {
+      "key": "redirect_catherine",
+      "label": "凯瑟琳重定向",
+      "type": "bool",
+      "default": false,
+      "group": "behavior"
+    },
+    {
+      "key": "weak_map_check",
+      "label": "允许在秘境中打开地图",
+      "type": "bool",
+      "default": false,
+      "group": "behavior"
+    },
+    {
+      "key": "legacy_paimon_menu",
+      "label": "旧版派蒙菜单",
+      "type": "bool",
+      "default": false,
+      "group": "behavior"
+    },
+    {
+      "key": "debug_mode",
+      "label": "调试模式",
+      "type": "bool",
+      "default": false,
+      "group": "behavior"
+    },
+    {
+      "key": "resin_original",
+      "label": "使用原粹树脂领取奖励",
+      "type": "bool",
+      "default": true,
+      "group": "resin"
+    },
+    {
+      "key": "resin_primogem",
+      "label": "使用原石领取奖励",
+      "type": "bool",
+      "default": true,
+      "group": "resin"
+    },
+    {
+      "key": "resin_fragile",
+      "label": "使用脆弱树脂领取奖励",
+      "type": "bool",
+      "default": true,
+      "group": "resin"
+    },
+    {
+      "key": "resin_transient",
+      "label": "使用须臾树脂领取奖励",
+      "type": "bool",
+      "default": true,
+      "group": "resin"
+    },
+    {
+      "key": "resin_condensed",
+      "label": "使用浓缩树脂领取奖励",
+      "type": "bool",
+      "default": true,
+      "group": "resin"
+    }
   ]
 }

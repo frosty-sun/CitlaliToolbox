@@ -17,6 +17,83 @@ use super::super::AppView;
 use super::PluginUpdateState;
 
 impl AppView {
+    /// 打开系统文件选择对话框：可选插件压缩包（ZIP/7z/RAR）、单个 DLL 或插件文件夹。
+    pub(super) fn import_plugin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let owner_hwnd = self.window_hwnd;
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = cx
+                .background_spawn(async move {
+                    crate::win::dialog::pick_plugin_source(
+                        "导入插件 - 选择插件文件，或进入插件文件夹后点击「选择当前文件夹」",
+                        owner_hwnd,
+                    )
+                })
+                .await;
+            let Some(path) = picked else { return };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.import_plugin_path(path, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// 导入指定路径的插件（文件夹、ZIP/7z/RAR、DLL 或配置文件）。
+    pub(super) fn import_plugin_path(
+        &mut self,
+        path: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let data_dir = self.data_dir();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { plugins::external::import_plugin(&data_dir, &path) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(id) => {
+                        let name = plugins::manifest(&id)
+                            .map(|manifest| manifest.name.clone())
+                            .unwrap_or_else(|| id.clone());
+                        this.config.set_plugin_enabled(&id, false);
+                        this.notice = format!("已导入插件「{name}」，默认未启用");
+                        this.save_config();
+                        this.refresh_plugin_registry(window, cx);
+                    }
+                    Err(error) => {
+                        this.notice = format!("导入插件失败: {error}");
+                        cx.notify();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn remove_external_plugin(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let data_dir = self.data_dir();
+        let id_owned = id.to_owned();
+        let result = plugins::external::remove_plugin(&data_dir, &id_owned);
+        match result {
+            Ok(()) => {
+                self.config.plugins.remove(&id_owned);
+                self.notice = "已移除外部插件".to_owned();
+                self.save_config();
+                self.refresh_plugin_registry(window, cx);
+            }
+            Err(error) => {
+                self.notice = format!("移除插件失败: {error}");
+                cx.notify();
+            }
+        }
+    }
+
     pub(super) fn set_plugin_enabled(&mut self, id: &str, enabled: bool) {
         self.config.set_plugin_enabled(id, enabled);
         self.save_config();
@@ -122,16 +199,69 @@ impl AppView {
 
     pub(super) fn render_launch_island(&self, view: &Entity<AppView>, p: Palette) -> AnyElement {
         let mut root = v_flex().w_full().gap(px(14.));
+        root = root.child(self.render_plugin_toolbar(view, p));
         for manifest in plugins::registry().manifests() {
             root = root.child(self.render_plugin_card(view, manifest, p));
         }
         root.into_any_element()
     }
 
+    fn render_plugin_toolbar(&self, view: &Entity<AppView>, p: Palette) -> AnyElement {
+        let view_folder = view.clone();
+        let view_drop = view.clone();
+        card(p)
+            .p(px(14.))
+            .gap(px(10.))
+            .on_drop::<ExternalPaths>(move |paths, window, cx| {
+                let Some(path) = paths.paths().first().cloned() else {
+                    return;
+                };
+                view_drop.update(cx, |this, cx| {
+                    this.import_plugin_path(path, window, cx);
+                });
+            })
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        v_flex()
+                            .gap(px(2.))
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child("导入外部插件"),
+                            )
+                            .child(muted_text(
+                                "支持导入文件夹、ZIP / 7z / RAR 压缩包或单个 DLL，也可直接拖入。",
+                                p,
+                            )),
+                    )
+                    .child(
+                        Button::new("plugin-import")
+                            .label("导入插件")
+                            .icon(IconName::FolderOpen)
+                            .outline()
+                            .on_click(move |_, window, cx| {
+                                view_folder.update(cx, |this, cx| {
+                                    this.import_plugin(window, cx);
+                                });
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_plugin_card(
         &self,
         view: &Entity<AppView>,
-        manifest: &PluginManifest,
+        manifest: &'static PluginManifest,
         p: Palette,
     ) -> AnyElement {
         let enabled = self.config.plugin_enabled(&manifest.id);
@@ -185,8 +315,8 @@ impl AppView {
                     )
                     .child(muted_text(manifest.description.clone(), p)),
             )
-            .child(
-                h_flex()
+            .child({
+                let mut actions = h_flex()
                     .items_center()
                     .gap(px(8.))
                     .child(div().text_size(px(12.)).text_color(p.muted).child("启用"))
@@ -202,8 +332,25 @@ impl AppView {
                                     cx.notify();
                                 });
                             }),
-                    ),
-            );
+                    );
+                if manifest.bind.external_dir().is_some() {
+                    let view_remove = view.clone();
+                    let remove_id = manifest.id.clone();
+                    actions = actions.child(
+                        Button::new(format!("plugin-remove-{}", manifest.id))
+                            .label("移除")
+                            .icon(IconName::Trash)
+                            .ghost()
+                            .compact()
+                            .on_click(move |_, window, cx| {
+                                view_remove.update(cx, |this, cx| {
+                                    this.remove_external_plugin(&remove_id, window, cx);
+                                });
+                            }),
+                    );
+                }
+                actions
+            });
 
         let mut card_el = card(p)
             .p(px(14.))

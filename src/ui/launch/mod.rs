@@ -17,6 +17,7 @@ use super::widgets::*;
 use super::AppView;
 
 mod advanced;
+mod install;
 mod island;
 mod options;
 
@@ -145,7 +146,26 @@ impl AppView {
         );
         self.launch.subscriptions.push(bgi_subscription);
 
-        // 插件文本配置项：输入时更新内存配置，失焦 / 回车时保存
+        self.bind_plugin_text_inputs(window, cx);
+
+        let hotkey_blur = cx.on_blur(
+            &self.launch.hotkey_focus,
+            window,
+            |this: &mut Self, _window, cx| {
+                if let Some((plugin_id, key)) = this.launch.recording_plugin_key.take() {
+                    let label = plugins::item_label_text(&plugin_id, &key);
+                    this.notice = format!("已取消{label}设置");
+                    cx.notify();
+                }
+            },
+        );
+        self.launch.subscriptions.push(hotkey_blur);
+    }
+}
+
+impl AppView {
+    /// 为当前插件清单中的文本配置项创建输入框并绑定保存逻辑。
+    fn bind_plugin_text_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut text_fields: Vec<(String, String)> = Vec::new();
         for manifest in plugins::registry().manifests() {
             for item in &manifest.items {
@@ -188,23 +208,37 @@ impl AppView {
             );
             self.launch.subscriptions.push(subscription);
         }
-
-        let hotkey_blur = cx.on_blur(
-            &self.launch.hotkey_focus,
-            window,
-            |this: &mut Self, _window, cx| {
-                if let Some((plugin_id, key)) = this.launch.recording_plugin_key.take() {
-                    let label = plugins::item_label_text(&plugin_id, &key);
-                    this.notice = format!("已取消{label}设置");
-                    cx.notify();
-                }
-            },
-        );
-        self.launch.subscriptions.push(hotkey_blur);
     }
-}
 
-impl AppView {
+    /// 导入或移除外部插件后，重新加载清单并重建文本输入框。
+    pub(super) fn refresh_plugin_registry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let data_dir = self.data_dir();
+        plugins::reload_registry(&data_dir);
+        let mut plugin_inputs = HashMap::new();
+        for manifest in plugins::registry().manifests() {
+            for item in &manifest.items {
+                if item.kind != plugins::ItemKind::Text {
+                    continue;
+                }
+                let current = plugins::str_of(&self.config.plugins, &manifest.id, &item.key);
+                let placeholder = if item.placeholder.is_empty() {
+                    item.label.clone()
+                } else {
+                    item.placeholder.clone()
+                };
+                let entity: Entity<InputState> = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder(placeholder)
+                        .default_value(current)
+                });
+                plugin_inputs.insert(plugins::input_key(&manifest.id, &item.key), entity);
+            }
+        }
+        self.launch.plugin_inputs = plugin_inputs;
+        self.bind_plugin_text_inputs(window, cx);
+        cx.notify();
+    }
+
     pub(super) fn init_game_info(&mut self) {
         if self.config.game_path.trim().is_empty() {
             if let Some(path) = game::auto_locate_game() {
