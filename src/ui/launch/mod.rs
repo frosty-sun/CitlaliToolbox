@@ -215,7 +215,7 @@ impl AppView {
         self.refresh_game_info();
     }
 
-    fn refresh_game_info(&mut self) {
+    pub(super) fn refresh_game_info(&mut self) {
         if self.config.game_path.trim().is_empty() {
             self.launch.game_info = None;
             self.launch.game_error = None;
@@ -247,10 +247,12 @@ impl AppView {
                     this.config.game_path = path.to_string_lossy().into_owned();
                     this.save_config();
                     this.refresh_game_info();
+                    this.home.game_update = None;
                     this.notice = match &this.launch.game_error {
                         Some(error) => format!("无效的游戏路径: {error}"),
                         None => format!("已设置游戏路径: {}", path.display()),
                     };
+                    this.check_game_update(false, cx);
                     cx.notify();
                 });
             }
@@ -258,13 +260,15 @@ impl AppView {
         .detach();
     }
 
-    fn auto_locate(&mut self) {
+    fn auto_locate(&mut self, cx: &mut Context<Self>) {
         match game::auto_locate_game() {
             Some(path) => {
                 self.config.game_path = path.to_string_lossy().into_owned();
                 self.save_config();
                 self.refresh_game_info();
+                self.home.game_update = None;
                 self.notice = format!("已自动找到游戏: {}", path.display());
+                self.check_game_update(false, cx);
             }
             None => {
                 self.notice =
@@ -382,6 +386,8 @@ impl AppView {
                         this.notice = format!("启动失败: {error}");
                     }
                 }
+                this.home.game_update = None;
+                this.check_game_update(false, cx);
                 cx.notify();
             });
         })
@@ -529,8 +535,22 @@ impl AppView {
                                     let view = view.clone();
                                     move |_, _, cx| {
                                         view.update(cx, |this, cx| {
-                                            this.auto_locate();
+                                            this.auto_locate(cx);
                                             cx.notify();
+                                        });
+                                    }
+                                }),
+                        )
+                        .child(
+                            Button::new("check-game-update")
+                                .label("检查游戏更新")
+                                .icon(IconName::RefreshCw)
+                                .outline()
+                                .on_click({
+                                    let view = view.clone();
+                                    move |_, _, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.check_game_update(true, cx);
                                         });
                                     }
                                 }),
@@ -648,6 +668,33 @@ impl AppView {
                                                     p.chip_bg,
                                                     p.muted,
                                                 ))
+                                                .when_some(
+                                                    self.home
+                                                        .game_update
+                                                        .as_ref()
+                                                        .filter(|check| check.update_available)
+                                                        .and_then(|check| check.release_version.clone()),
+                                                    |el, release| {
+                                                        el.child(chip(
+                                                            format!("可更新 {release}"),
+                                                            p.orange_soft,
+                                                            p.orange,
+                                                        ))
+                                                    },
+                                                )
+                                                .when_some(
+                                                    self.home
+                                                        .game_update
+                                                        .as_ref()
+                                                        .and_then(|check| check.preview_target.clone()),
+                                                    |el, preview| {
+                                                        el.child(chip(
+                                                            format!("预下载 {preview}"),
+                                                            p.accent_soft,
+                                                            p.accent_bright,
+                                                        ))
+                                                    },
+                                                )
                                             }),
                                     )
                                     .child(

@@ -21,6 +21,7 @@ use gpui_kit::*;
 
 use crate::config::AppConfig;
 use crate::win::game;
+use crate::win::game_update;
 use crate::win::system;
 
 use self::account::AccountState;
@@ -122,19 +123,28 @@ impl AppView {
             }
         }
         this.init_game_info();
+        if let Some(info) = this.launch.game_info.clone() {
+            this.home.game_update =
+                game_update::load_cached_check(&this.data_dir(), &info);
+        }
         this.reload_gacha();
         this.launch.game_status = game::status();
         this.load_home_content(cx);
         this.auto_sign_in(cx);
         this.check_update(true, cx);
         this.check_plugin_update(true, cx);
+        this.check_game_update(false, cx);
 
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(400))
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.launch.sync_game_status() {
+                let mut changed = this.launch.sync_game_status();
+                if this.sync_game_update_progress() {
+                    changed = true;
+                }
+                if changed {
                     cx.notify();
                 }
                 if this.page == Page::DailyNote && this.daily_note_auto_refresh_due() {

@@ -25,6 +25,14 @@
 - **游戏增强**：
   - 目标帧率、后台帧率、开队进度条、任务横幅等。
   - 合成台快捷键与圣遗物锁定快捷键（在圣遗物详情界面快速锁定 / 解锁）。
+### 游戏更新与预下载
+
+- 启动工具箱时在后台向官方接口检查当前区服的正式版本与预下载版本；主页右上角下载图标、「启动游戏」页的「检查游戏更新」按钮也可手动检查。
+- 有正式版更新或预下载时，主页左侧会显示「游戏更新」卡片：
+  - **更新游戏**：按官方清单对比本地版本，只下载有变化的区块并合并到游戏目录，完成后回写 `config.ini` 的 `game_version`。执行前需关闭游戏。
+  - **预下载**：只把需要的区块写入 `{游戏目录}\chunk\` 缓存，不影响当前游戏；缓存齐全后可在卡片上一键「合并预下载」提前安装。提前合并可能导致暂时无法进入游戏，合并同样需要关闭游戏。
+- 实现思路参考 [Genshin-Valhalla](https://github.com/ChiyukiKazama/Genshin-Valhalla) 的 GameUpdate 模块，使用官方 HYP / Sophon 接口与清单区块差分；未实现 `ldiff` 二进制补丁，旧版本清单不可用时会退化为校验本地文件并补齐差异。
+
 ### 插件系统
 
 内置插件的界面与配置由插件清单声明，工具箱只做通用渲染与下发：
@@ -106,6 +114,7 @@
 | 已更新的插件 DLL | `{数据目录}\plugins\island\` |
 | 插件自带清单（覆盖内置兜底） | `{数据目录}\plugins\<插件ID>\plugin.json` |
 | 游戏配置备份 | `{数据目录}\ServerCache\config_cn.ini` / `config_oversea.ini` |
+| 游戏更新缓存与预下载状态 | `{游戏目录}\chunk\` / `{数据目录}\GameUpdate\preview.json` |
 | 区服切换缓存 | `{数据目录}\ServerCache\Oversea\` / `Chinese\` / `Chunks\` |
 | 技能 CD 插件日志 | `{数据目录}\Repository\Snap.ContentDelivery\DisplayCD\DisplayCD.log` |
 
@@ -178,6 +187,7 @@ src/
   hoyolab.rs             米游社登录、角色、签到、祈愿凭据
   win/
     game.rs              游戏定位、启动编排、注入与进程监控
+    game_update.rs       游戏版本检查、预下载与差量更新
     helper.rs            启动辅助程序通信协议
     island.rs            游戏增强共享内存布局
     system.rs            Win32 封装
