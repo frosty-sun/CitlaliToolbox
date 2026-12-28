@@ -8,7 +8,7 @@ pub mod update;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{OnceLock, RwLock};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -166,7 +166,7 @@ pub struct PluginRegistry {
     manifests: Vec<PluginManifest>,
 }
 
-static REGISTRY: OnceLock<PluginRegistry> = OnceLock::new();
+static REGISTRY: OnceLock<RwLock<&'static PluginRegistry>> = OnceLock::new();
 
 const BUILTIN_MANIFESTS: &[&str] = &[
     include_str!("../../assets/plugins/island.json"),
@@ -174,16 +174,52 @@ const BUILTIN_MANIFESTS: &[&str] = &[
     include_str!("../../assets/plugins/displaycd.json"),
 ];
 
+fn builtin_registry() -> &'static PluginRegistry {
+    Box::leak(Box::new(PluginRegistry::parse_builtin()))
+}
+
 impl PluginRegistry {
     fn parse_builtin() -> Self {
         let mut manifests = Vec::new();
         for text in BUILTIN_MANIFESTS {
             match serde_json::from_str::<PluginManifest>(text) {
                 Ok(manifest) => manifests.push(manifest),
-                Err(error) => eprintln!("插件清单解析失败: {error}"),
+                Err(error) => eprintln!("内置插件清单解析失败: {error}"),
             }
         }
         Self { manifests }
+    }
+
+    /// 以内置清单为兜底，再用数据目录下 `plugins/<id>/plugin.json` 覆盖。
+    /// 这些覆盖清单由插件发布包提供，新增/调整设置项无需更新工具箱。
+    pub fn load(data_dir: &Path) -> Self {
+        let mut registry = Self::parse_builtin();
+        let plugins_dir = data_dir.join("plugins");
+        let Ok(entries) = fs::read_dir(&plugins_dir) else {
+            return registry;
+        };
+        for entry in entries.flatten() {
+            let manifest_path = entry.path().join("plugin.json");
+            let Ok(text) = fs::read_to_string(&manifest_path) else {
+                continue;
+            };
+            match serde_json::from_str::<PluginManifest>(&text) {
+                Ok(manifest) => match registry.manifests.iter_mut().find(|item| item.id == manifest.id)
+                {
+                    Some(existing) => *existing = manifest,
+                    None => eprintln!(
+                        "忽略未内置的插件清单 {}（id={}）",
+                        manifest_path.display(),
+                        manifest.id
+                    ),
+                },
+                Err(error) => eprintln!(
+                    "插件清单解析失败 ({}): {error}",
+                    manifest_path.display()
+                ),
+            }
+        }
+        registry
     }
 
     pub fn manifests(&self) -> impl Iterator<Item = &PluginManifest> {
@@ -195,8 +231,17 @@ impl PluginRegistry {
     }
 }
 
+/// 加载生效的插件清单：内置兜底 + 数据目录下插件自带的覆盖清单。
+/// 应在界面创建前调用；之后可通过 `registry()` 获取当前快照。
+pub fn reload_registry(data_dir: &Path) {
+    let snapshot: &'static PluginRegistry = Box::leak(Box::new(PluginRegistry::load(data_dir)));
+    let lock = REGISTRY.get_or_init(|| RwLock::new(builtin_registry()));
+    *lock.write().unwrap_or_else(|error| error.into_inner()) = snapshot;
+}
+
 pub fn registry() -> &'static PluginRegistry {
-    REGISTRY.get_or_init(PluginRegistry::parse_builtin)
+    let lock = REGISTRY.get_or_init(|| RwLock::new(builtin_registry()));
+    *lock.read().unwrap_or_else(|error| error.into_inner())
 }
 
 pub fn manifest(id: &str) -> Option<&'static PluginManifest> {
@@ -510,6 +555,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn loads_override_manifest_from_data_dir() {
+        let root = std::env::temp_dir().join(format!(
+            "citlali-manifest-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or_default()
+        ));
+        let island_dir = root.join("plugins").join("island");
+        std::fs::create_dir_all(&island_dir).unwrap();
+        std::fs::write(
+            island_dir.join("plugin.json"),
+            r#"{"id":"island","name":"游戏增强 Pro","items":[{"key":"extra_toggle","label":"新开关","type":"bool","default":true}]}"#,
+        )
+        .unwrap();
+
+        let registry = PluginRegistry::load(&root);
+        let island = registry.get("island").expect("island manifest");
+        assert_eq!(island.name, "游戏增强 Pro");
+        assert!(island.item("extra_toggle").is_some());
+        // 未提供覆盖清单的插件仍使用内置清单
+        let autopickup = registry.get("autopickup").expect("autopickup manifest");
+        assert!(autopickup.item("autopickup_star1").is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -22,6 +22,8 @@ fn main() {
     }
 
     let config = config::AppConfig::load();
+    // 加载内置清单与数据目录中插件自带的覆盖清单，后续界面按生效清单渲染。
+    plugins::reload_registry(&config.resolved_data_dir());
     let dark = config.theme != "light";
 
     gpui_kit::application()

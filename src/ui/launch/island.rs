@@ -89,8 +89,10 @@ impl AppView {
                         this.plugin_update = PluginUpdateState::Installed {
                             version: release.version.clone(),
                         };
-                        this.notice =
-                            format!("插件已更新至 v{}，下次启动游戏时生效", release.version);
+                        this.notice = format!(
+                            "插件已更新至 v{}，重启工具箱并下次启动游戏时生效",
+                            release.version
+                        );
                     }
                     Err(error) => {
                         this.plugin_update = PluginUpdateState::Failed(format!("{error}"));
@@ -273,7 +275,7 @@ impl AppView {
             ),
             PluginUpdateState::Installed { version } => (
                 "插件已更新".to_owned(),
-                format!("已安装 v{version}，下次启动游戏时生效"),
+                format!("已安装 v{version}，重启工具箱并下次启动游戏时生效"),
             ),
             PluginUpdateState::Failed(error) => ("插件更新失败".to_owned(), error.clone()),
         };

@@ -29,11 +29,11 @@
 
 内置插件的界面与配置由插件清单声明，工具箱只做通用渲染与下发：
 
-- 清单位于 `assets/plugins/*.json`（`island`、`autopickup`、`displaycd`），声明插件的名称、作者、分组和配置项（`bool` / `number` / `text` / `enum` / `hotkey`，支持 `min` / `max` / `step` / `visible_when`）。
-- 新增设置项只需修改清单与插件实现，无需改动工具箱 UI 或共享内存结构体。
+- 内置兜底清单位于 `assets/plugins/*.json`（`island`、`autopickup`、`displaycd`），声明插件的名称、作者、分组和配置项（`bool` / `number` / `text` / `enum` / `hotkey`，支持 `min` / `max` / `step` / `visible_when`）。
+- 实际生效的清单在启动时从 `{数据目录}/plugins/<id>/plugin.json` 读取并覆盖内置兜底；这些清单随插件发布包提供（`plugin.json` / `plugins.json`），由插件更新器一并下载。插件新增设置项只需发布新的插件版本，无需发工具箱版本。
 - 启用状态与配置值按 `plugins.<id>.enabled / values` 保存在本地配置中，旧版 `launch` 中的插件字段会在首次启动时自动迁移。
 - 游戏增强类插件（`island` / `autopickup`）的配置写入 `island-config.json`，共享内存只保留控制块与配置修订号，插件按修订号热加载；第三方 INI 插件（`displaycd`）由清单里的段映射生成 `config.ini`。
-- 「插件与增强」页面会检查 [CitlaliIsland Releases](https://github.com/yhc0501/CitlaliIsland/releases) 并展示插件版本更新，可一键下载最新 DLL 到数据目录，下次启动游戏时优先使用（版本与当前游戏不兼容时仍回退内置版本）。
+- 「插件与增强」页面会检查 [CitlaliIsland Releases](https://github.com/yhc0501/CitlaliIsland/releases) 并展示插件版本更新，可一键下载最新 DLL 与插件清单到数据目录，重启工具箱后使用新清单渲染设置项，下次启动游戏时优先使用新 DLL（版本与当前游戏不兼容时仍回退内置版本）。
 
 ### 祈愿记录
 
@@ -104,6 +104,7 @@
 | 注入组件与插件 | `{数据目录}\Repository\Snap.ContentDelivery\` |
 | 游戏增强配置（JSON） | `{数据目录}\Repository\Snap.ContentDelivery\island-config.json` |
 | 已更新的插件 DLL | `{数据目录}\plugins\island\` |
+| 插件自带清单（覆盖内置兜底） | `{数据目录}\plugins\<插件ID>\plugin.json` |
 | 游戏配置备份 | `{数据目录}\ServerCache\config_cn.ini` / `config_oversea.ini` |
 | 区服切换缓存 | `{数据目录}\ServerCache\Oversea\` / `Chinese\` / `Chunks\` |
 | 技能 CD 插件日志 | `{数据目录}\Repository\Snap.ContentDelivery\DisplayCD\DisplayCD.log` |
