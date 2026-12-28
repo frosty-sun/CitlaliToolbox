@@ -280,16 +280,18 @@ impl AppView {
                         div()
                             .text_size(px(11.))
                             .text_color(if self.elevated { p.faint } else { p.danger })
-                            .child(if !self.elevated {
-                                "需要管理员权限"
-                            } else if self.config.launch.island_enabled {
-                                "游戏增强已开启"
-                            } else if self.config.launch.autopickup_enabled
-                                || self.config.launch.skill_cd_enabled
-                            {
-                                "游戏插件已开启"
-                            } else {
-                                "游戏增强未开启"
+                            .child({
+                                if !self.elevated {
+                                    "需要管理员权限".to_owned()
+                                } else {
+                                    let names =
+                                        crate::plugins::enabled_short_names(&self.config.plugins);
+                                    if names.is_empty() {
+                                        "游戏增强未开启".to_owned()
+                                    } else {
+                                        format!("已启用：{}", names.join(" + "))
+                                    }
+                                }
                             }),
                     ),
             );

@@ -6,6 +6,7 @@ mod gacha;
 mod home;
 mod hoyolab;
 mod paths;
+mod plugins;
 mod ui;
 mod update;
 mod win;

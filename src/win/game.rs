@@ -25,10 +25,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::assets;
-use crate::config::{DelayedProgram, LaunchSettings};
+use crate::config::{AppConfig, DelayedProgram, LaunchSettings, PluginConfig};
 use crate::paths;
+use crate::plugins;
 use crate::win::helper::HelperClient;
-use crate::win::island::{IslandEnvironment, IslandShared};
+use crate::win::island::IslandShared;
 use crate::win::system::{
     close_handle, is_elevated, open_process, process_alive, shell_execute_ex, shell_open,
     terminate_process, to_wide, SendHandle,
@@ -627,25 +628,34 @@ pub struct GameStatus {
     pub message: String,
 }
 
+#[derive(Clone)]
+struct LiveConfig {
+    launch: LaunchSettings,
+    plugins: HashMap<String, PluginConfig>,
+}
+
 static STATUS: OnceLock<Mutex<GameStatus>> = OnceLock::new();
-static LIVE_SETTINGS: OnceLock<Mutex<Option<LaunchSettings>>> = OnceLock::new();
+static LIVE_SETTINGS: OnceLock<Mutex<Option<LiveConfig>>> = OnceLock::new();
 
 fn status_cell() -> &'static Mutex<GameStatus> {
     STATUS.get_or_init(|| Mutex::new(GameStatus::default()))
 }
 
-fn live_settings_cell() -> &'static Mutex<Option<LaunchSettings>> {
+fn live_settings_cell() -> &'static Mutex<Option<LiveConfig>> {
     LIVE_SETTINGS.get_or_init(|| Mutex::new(None))
 }
 
-/// 保存界面最新设置，供游戏运行中的注入环境实时读取。
-pub fn set_live_settings(settings: &LaunchSettings) {
+/// 保存界面最新配置，供游戏运行中的注入环境实时读取。
+pub fn set_live_settings(config: &AppConfig) {
     if let Ok(mut guard) = live_settings_cell().lock() {
-        *guard = Some(settings.clone());
+        *guard = Some(LiveConfig {
+            launch: config.launch.clone(),
+            plugins: config.plugins.clone(),
+        });
     }
 }
 
-fn current_live_settings(fallback: &LaunchSettings) -> LaunchSettings {
+fn current_live_settings(fallback: &LiveConfig) -> LiveConfig {
     live_settings_cell()
         .lock()
         .ok()
@@ -696,58 +706,15 @@ fn backup_config(data_dir: &Path, game_dir: &Path, is_oversea: bool) {
     let _ = fs::copy(source, cache.join(name));
 }
 
-/// 按面板设置生成「显示全队技能CD」插件读取的配置文件。
-fn write_display_cd_config(dir: &Path, settings: &LaunchSettings) -> Result<()> {
-    fn bool_value(value: bool) -> &'static str {
-        if value {
-            "1"
-        } else {
-            "0"
-        }
+/// 比较两个版本号的主次版本是否一致（例如 7.3.0 与 7.3.1 视为同一游戏版本系列）。
+fn same_game_family(left: &str, right: &str) -> bool {
+    fn family(version: &str) -> Option<(u32, u32)> {
+        let mut parts = version.trim().trim_start_matches(['v', 'V']).split('.');
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts.next()?.parse().ok()?;
+        Some((major, minor))
     }
-    let content = format!(
-        "[General]\n\
-Name = 显示全队技能CD\n\
-Description = 可显示前后台角色技能的剩余冷却时间和充能进度\n\
-Developer = 风间千雪\n\
-File = DisplayCD.dll\n\
-Version = {version}\n\
-GameVersion = 7.3\n\
-\n\
-[ShowElementalSkillCD]\n\
-Name = 显示元素战技CD\n\
-Type = bool\n\
-Value = {skill}\n\
-\n\
-[ShowElementalBurstCD]\n\
-Name = 显示元素爆发CD\n\
-Type = bool\n\
-Value = {burst}\n\
-\n\
-[ShowChargeIndicators]\n\
-Name = 显示战技充能次数\n\
-Type = bool\n\
-Value = {charge}\n\
-\n\
-[ShowElementalBurstEnergy]\n\
-Name = 显示元素爆发充能\n\
-Type = bool\n\
-Value = {energy}\n\
-\n\
-[AlwaysShowElementalBurstIcon]\n\
-Name = 始终显示元素爆发图标\n\
-Type = bool\n\
-Value = {always_icon}\n",
-        version = assets::DISPLAY_CD_VERSION,
-        skill = bool_value(settings.skill_cd_skill),
-        burst = bool_value(settings.skill_cd_burst),
-        charge = bool_value(settings.skill_cd_charge),
-        energy = bool_value(settings.skill_cd_energy),
-        always_icon = bool_value(settings.skill_cd_always_icon),
-    );
-    let path = dir.join("config.ini");
-    fs::write(&path, &content).with_context(|| format!("写入 {} 失败", path.display()))?;
-    Ok(())
+    matches!((family(left), family(right)), (Some(left), Some(right)) if left == right)
 }
 
 fn resolve_island_dll(data_dir: &Path, info: &GameInfo) -> Result<PathBuf> {
@@ -756,6 +723,14 @@ fn resolve_island_dll(data_dir: &Path, info: &GameInfo) -> Result<PathBuf> {
         .installed_version
         .clone()
         .unwrap_or_else(|| assets::ISLAND_VERSION.to_owned());
+
+    // 优先使用从 GitHub Release 更新下来的插件（需与当前游戏版本兼容）。
+    if let Some((version, path)) = plugins::update::installed_island(data_dir) {
+        if version == wanted_version || same_game_family(&version, &wanted_version) {
+            return Ok(path);
+        }
+    }
+
     let wanted = repo.join(format!(
         "CitlaliIsland_{wanted_version}.dll"
     ));
@@ -777,10 +752,10 @@ fn resolve_island_dll(data_dir: &Path, info: &GameInfo) -> Result<PathBuf> {
     );
 }
 
-/// 启动游戏。`island_enabled` 时启用增强功能，否则普通启动。
+/// 启动游戏。启用了任一插件时通过 Helper 注入并下发插件配置，否则普通启动。
 pub fn launch_game(
     data_dir: &Path,
-    settings: &LaunchSettings,
+    config: &AppConfig,
     game_exe: &Path,
     advanced_start_enabled: bool,
     advanced_program: &str,
@@ -790,7 +765,14 @@ pub fn launch_game(
     if is_running() {
         bail!("游戏已经在运行中");
     }
-    set_live_settings(settings);
+    set_live_settings(config);
+
+    let settings = &config.launch;
+    let plugins_map = &config.plugins;
+    let snapshot = LiveConfig {
+        launch: settings.clone(),
+        plugins: plugins_map.clone(),
+    };
 
     let scheme = scheme_by_id(settings.scheme.trim());
     paths::ensure_data_dir(data_dir)?;
@@ -836,11 +818,19 @@ pub fn launch_game(
         None
     };
 
+    let enabled_plugins = plugins::enabled_manifests(plugins_map);
+    let needs_island = enabled_plugins
+        .iter()
+        .any(|manifest| matches!(manifest.bind, plugins::PluginBind::IslandShm));
+    let external_plugins: Vec<&'static plugins::PluginManifest> = enabled_plugins
+        .iter()
+        .copied()
+        .filter(|manifest| matches!(manifest.bind, plugins::PluginBind::ExternalIni { .. }))
+        .collect();
+    let use_helper = needs_island || !external_plugins.is_empty();
+
     let run_as = !is_elevated();
     let result: Result<u32> = (|| {
-        let use_helper = settings.island_enabled
-            || settings.autopickup_enabled
-            || settings.skill_cd_enabled;
         if !use_helper {
             let handle = shell_execute_ex(&exe, &args, &game_dir, run_as)?
                 .ok_or_else(|| anyhow!("未能获取游戏进程句柄"))?;
@@ -849,13 +839,13 @@ pub fn launch_game(
                 pid,
                 handle,
                 None,
-                settings.clone(),
+                snapshot.clone(),
                 registry_restore.clone(),
             );
             return Ok(pid);
         }
 
-        let island_dll = if settings.island_enabled || settings.autopickup_enabled {
+        let island_dll = if needs_island {
             Some(resolve_island_dll(data_dir, &info)?)
         } else {
             None
@@ -876,23 +866,41 @@ pub fn launch_game(
 
         let mut shared = None;
         if let Some(island_dll) = island_dll {
-            let env = IslandEnvironment::init(settings, info.is_oversea);
-            let island_shared = IslandShared::create(env)?;
+            let config_path = plugins::island_config_path(data_dir);
+            let values = plugins::island_config_values(settings, plugins_map, 0);
+            let island_shared = IslandShared::create(&config_path, &values)?;
             let island_dll_w = island_dll.to_string_lossy().into_owned();
             client.load_library("Island", &island_dll_w)?;
             shared = Some(island_shared);
         }
 
-        if settings.skill_cd_enabled {
-            let display_cd_dir = display_cd_path
+        if !external_plugins.is_empty() {
+            let content_root = display_cd_path
                 .parent()
-                .ok_or_else(|| anyhow!("无效的技能 CD 显示插件路径"))?;
-            write_display_cd_config(display_cd_dir, settings)
-                .context("写入技能 CD 显示插件配置失败")?;
-            let display_cd_w = display_cd_path.to_string_lossy().into_owned();
-            client
-                .load_library("DisplayCD::DisplayCD.dll", &display_cd_w)
-                .context("加载技能 CD 显示插件失败")?;
+                .ok_or_else(|| anyhow!("无效的插件目录路径"))?
+                .to_path_buf();
+            for manifest in &external_plugins {
+                let plugins::PluginBind::ExternalIni { dll, subdir, .. } = &manifest.bind else {
+                    continue;
+                };
+                let plugin_dir = if subdir.trim().is_empty() {
+                    content_root.clone()
+                } else {
+                    content_root.join(subdir.trim())
+                };
+                plugins::write_external_ini(manifest, plugins_map, &plugin_dir)
+                    .with_context(|| format!("写入 {} 插件配置失败", manifest.name))?;
+                let dll_path = plugin_dir.join(dll);
+                let dll_path_text = dll_path.to_string_lossy().into_owned();
+                let load_name = if subdir.trim().is_empty() {
+                    dll.clone()
+                } else {
+                    format!("{}::{}", subdir.trim(), dll)
+                };
+                client
+                    .load_library(&load_name, &dll_path_text)
+                    .with_context(|| format!("加载 {} 插件失败", manifest.name))?;
+            }
         }
 
         client.resume_main_thread()?;
@@ -901,7 +909,7 @@ pub fn launch_game(
             pid,
             handle,
             shared,
-            settings.clone(),
+            snapshot.clone(),
             registry_restore.clone(),
         );
         Ok(pid)
@@ -1104,8 +1112,8 @@ fn spawn_bettergi(pid: u32, enabled: bool, path: &str) {
 fn spawn_monitor(
     pid: u32,
     handle: HANDLE,
-    island: Option<IslandShared>,
-    settings: LaunchSettings,
+    mut island: Option<IslandShared>,
+    snapshot: LiveConfig,
     registry_restore: Option<(bool, Vec<u8>)>,
 ) {
     let handle = SendHandle(handle);
@@ -1116,9 +1124,14 @@ fn spawn_monitor(
                 break;
             }
 
-            if let Some(shared) = &island {
-                let current_settings = current_live_settings(&settings);
-                shared.update(&current_settings, pid);
+            if let Some(shared) = island.as_mut() {
+                let current_settings = current_live_settings(&snapshot);
+                let values = plugins::island_config_values(
+                    &current_settings.launch,
+                    &current_settings.plugins,
+                    pid,
+                );
+                let _ = shared.sync(&values);
                 let view = shared.view();
                 set_status(|status| {
                     status.running = true;
@@ -1248,35 +1261,55 @@ mod tests {
     }
 
     #[test]
-    fn island_environment_layout_and_values() {
-        assert_eq!(std::mem::size_of::<IslandEnvironment>(), 1896);
-        let mut settings = LaunchSettings::default();
-        settings.island_enabled = true;
-        settings.target_fov = 60.0;
-        settings.target_fps = 120;
-        settings.background_fps_enabled = true;
-        settings.background_fps = 15;
-        settings.autopickup_enabled = true;
-        settings.autopickup_star1 = false;
-        settings.autopickup_preset = 2;
-        settings.autopickup_blacklist2 = "异界生命核 混沌炉心".to_owned();
-        let env = IslandEnvironment::init(&settings, false);
-        assert_eq!(env.is_oversea, 0);
-        assert_eq!(env.enable_set_field_of_view, 1);
-        assert_eq!(env.field_of_view, 60.0);
-        assert_eq!(env.enable_set_target_frame_rate, 1);
-        // game_process_id == 0 时不进入后台帧率判断
-        assert_eq!(env.target_frame_rate, 120);
-        assert_eq!(env.resin_000106_allowed, 1);
-        assert_eq!(env.enable_enhancements, 1);
-        assert_eq!(env.autopickup_enabled, 1);
-        assert_eq!(env.autopickup_star1, 0);
-        assert_eq!(env.autopickup_preset, 2);
-        let blacklist = &env.autopickup_blacklist2.0;
-        let end = blacklist.iter().position(|byte| *byte == 0).unwrap();
-        assert_eq!(
-            std::str::from_utf8(&blacklist[..end]).unwrap(),
-            "异界生命核 混沌炉心"
+    fn island_values_follow_plugin_manifests() {
+        let mut plugins = HashMap::new();
+        plugins.insert(
+            "island".to_owned(),
+            PluginConfig {
+                enabled: true,
+                values: serde_json::json!({
+                    "fov_enabled": true,
+                    "target_fov": 60.0,
+                    "fps_enabled": true,
+                    "target_fps": 120,
+                    "background_fps_enabled": true,
+                    "background_fps": 15
+                })
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+            },
         );
+        plugins.insert(
+            "autopickup".to_owned(),
+            PluginConfig {
+                enabled: true,
+                values: serde_json::json!({
+                    "autopickup_star1": false,
+                    "autopickup_preset": "2",
+                    "autopickup_blacklist2": "异界生命核 混沌炉心"
+                })
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+            },
+        );
+        let mut settings = LaunchSettings::default();
+        settings.using_touch_screen = false;
+        let values = crate::plugins::island_config_values(&settings, &plugins, 0);
+        assert_eq!(values["enable_enhancements"], serde_json::json!(true));
+        assert_eq!(values["fov_enabled"], serde_json::json!(true));
+        assert_eq!(values["target_fov"], serde_json::json!(60.0));
+        // game_process_id == 0 时不进入后台帧率判断
+        assert_eq!(values["target_fps"], serde_json::json!(120));
+        assert_eq!(values["autopickup_enabled"], serde_json::json!(true));
+        assert_eq!(values["autopickup_star1"], serde_json::json!(false));
+        assert_eq!(values["autopickup_preset"], serde_json::json!("2"));
+        assert_eq!(
+            values["autopickup_blacklist2"],
+            serde_json::json!("异界生命核 混沌炉心")
+        );
+        // 清单默认值自动补齐
+        assert_eq!(values["resin_original"], serde_json::json!(true));
     }
 }

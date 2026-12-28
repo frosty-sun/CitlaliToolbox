@@ -1,36 +1,671 @@
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::config::LaunchSettings;
+use serde_json::Value;
+
+use crate::plugins::{self, ItemKind, PluginItem, PluginManifest};
+use crate::win::system;
 
 use super::super::theme::{gradient, Palette};
 use super::super::widgets::*;
 use super::super::AppView;
-use super::HotkeyTarget;
+use super::PluginUpdateState;
 
 impl AppView {
-    pub(super) fn render_hotkey_control(
+    pub(super) fn set_plugin_enabled(&mut self, id: &str, enabled: bool) {
+        self.config.set_plugin_enabled(id, enabled);
+        self.save_config();
+    }
+
+    pub(super) fn set_plugin_value(&mut self, id: &str, key: &str, value: Value) {
+        self.config.set_plugin_value(id, key, value);
+        self.save_config();
+    }
+
+    pub(crate) fn check_plugin_update(&mut self, silent: bool, cx: &mut Context<Self>) {
+        if matches!(
+            &self.plugin_update,
+            PluginUpdateState::Checking | PluginUpdateState::Downloading { .. }
+        ) {
+            return;
+        }
+        self.plugin_update = PluginUpdateState::Checking;
+        cx.notify();
+        let installed = self.plugin_installed.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { plugins::update::check_island(&installed) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.plugin_update = match result {
+                    Ok(plugins::update::CheckOutcome::UpToDate { latest }) => {
+                        PluginUpdateState::UpToDate { latest }
+                    }
+                    Ok(plugins::update::CheckOutcome::Available(info)) => {
+                        if !silent {
+                            this.notice =
+                                format!("插件有新版本 v{}，可在插件页面更新", info.version);
+                        }
+                        PluginUpdateState::Available(info)
+                    }
+                    Ok(plugins::update::CheckOutcome::NoRelease) => PluginUpdateState::UpToDate {
+                        latest: String::new(),
+                    },
+                    Err(_) if silent => PluginUpdateState::Idle,
+                    Err(error) => PluginUpdateState::Failed(format!("{error}")),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn install_plugin_update(
+        &mut self,
+        release: plugins::update::ReleaseInfo,
+        cx: &mut Context<Self>,
+    ) {
+        self.plugin_update = PluginUpdateState::Downloading {
+            version: release.version.clone(),
+        };
+        cx.notify();
+        let data_dir = self.data_dir();
+        cx.spawn(async move |this, cx| {
+            let task_release = release.clone();
+            let result = cx
+                .background_spawn(async move {
+                    plugins::update::download_and_install(&data_dir, &task_release)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(_path) => {
+                        this.plugin_installed = release.version.clone();
+                        this.plugin_update = PluginUpdateState::Installed {
+                            version: release.version.clone(),
+                        };
+                        this.notice =
+                            format!("插件已更新至 v{}，下次启动游戏时生效", release.version);
+                    }
+                    Err(error) => {
+                        this.plugin_update = PluginUpdateState::Failed(format!("{error}"));
+                        this.notice = format!("插件更新失败: {error}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_plugin_url(&mut self, url: String, failure: &'static str, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move { system::shell_open(&url, "", "") })
+                .await;
+            if let Err(error) = result {
+                let _ = this.update(cx, |this, cx| {
+                    this.notice = format!("{failure}: {error}");
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn render_launch_island(&self, view: &Entity<AppView>, p: Palette) -> AnyElement {
+        let mut root = v_flex().w_full().gap(px(14.));
+        for manifest in plugins::registry().manifests() {
+            root = root.child(self.render_plugin_card(view, manifest, p));
+        }
+        root.into_any_element()
+    }
+
+    fn render_plugin_card(
         &self,
         view: &Entity<AppView>,
-        target: HotkeyTarget,
+        manifest: &PluginManifest,
+        p: Palette,
+    ) -> AnyElement {
+        let enabled = self.config.plugin_enabled(&manifest.id);
+        let view_toggle = view.clone();
+        let plugin_id = manifest.id.clone();
+        let switch_id = format!("plugin-enabled-{}", manifest.id);
+
+        let version_chip = if manifest.update.is_some() {
+            Some((
+                format!("插件 v{}", self.plugin_installed),
+                p.accent_soft,
+                p.accent_bright,
+            ))
+        } else {
+            None
+        };
+
+        let header = h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(12.))
+            .child(icon_tile(
+                plugin_icon(&manifest.icon),
+                p.accent_soft,
+                p.accent_bright,
+                34.,
+            ))
+            .child(
+                v_flex()
+                    .gap(px(2.))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child(manifest.name.clone()),
+                            )
+                            .when(!manifest.author.is_empty(), |el| {
+                                el.child(chip(manifest.author.clone(), p.chip_bg, p.muted))
+                            })
+                            .when_some(version_chip, |el, (text, bg, fg)| {
+                                el.child(chip(text, bg, fg))
+                            }),
+                    )
+                    .child(muted_text(manifest.description.clone(), p)),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(div().text_size(px(12.)).text_color(p.muted).child("启用"))
+                    .child(
+                        Switch::new(switch_id)
+                            .small()
+                            .checked(enabled)
+                            .on_click(move |value, _window, cx| {
+                                let value = *value;
+                                let plugin_id = plugin_id.clone();
+                                view_toggle.update(cx, |this, cx| {
+                                    this.set_plugin_enabled(&plugin_id, value);
+                                    cx.notify();
+                                });
+                            }),
+                    ),
+            );
+
+        let mut card_el = card(p)
+            .p(px(14.))
+            .gap(px(10.))
+            .bg(gradient(135., p.card, p.card_alt))
+            .border_color(p.border_strong)
+            .child(header);
+
+        if manifest.update.is_some() {
+            card_el = card_el.child(self.render_plugin_update_panel(view, p));
+        }
+
+        let groups = collect_visible_groups(manifest, &self.config.plugins);
+        if !groups.is_empty() {
+            let grid = if groups.len() == 1 {
+                let (group_title, items) = &groups[0];
+                self.render_group_card(view, manifest, group_title, items, true, p)
+            } else {
+                let mut col1 = v_flex().flex_1().min_w(px(0.)).gap(px(10.));
+                let mut col2 = v_flex().flex_1().min_w(px(0.)).gap(px(10.));
+                for (index, (group_title, items)) in groups.iter().enumerate() {
+                    let block = self.render_group_card(view, manifest, group_title, items, false, p);
+                    if index % 2 == 0 {
+                        col1 = col1.child(block);
+                    } else {
+                        col2 = col2.child(block);
+                    }
+                }
+                h_flex()
+                    .w_full()
+                    .items_start()
+                    .gap(px(10.))
+                    .child(col1)
+                    .child(col2)
+                    .into_any_element()
+            };
+            card_el = card_el.child(grid);
+        }
+
+        card_el.into_any_element()
+    }
+
+    fn render_plugin_update_panel(&self, view: &Entity<AppView>, p: Palette) -> AnyElement {
+        let installed = self.plugin_installed.clone();
+        let (heading, detail) = match &self.plugin_update {
+            PluginUpdateState::Idle => (
+                "插件版本更新".to_owned(),
+                "从 GitHub Release 检查并自动更新插件".to_owned(),
+            ),
+            PluginUpdateState::Checking => (
+                "正在检查插件更新".to_owned(),
+                "正在获取最新发布信息…".to_owned(),
+            ),
+            PluginUpdateState::UpToDate { latest } if latest.is_empty() => (
+                "插件版本更新".to_owned(),
+                format!("当前版本 v{installed}，发布页暂无可用版本"),
+            ),
+            PluginUpdateState::UpToDate { latest } => (
+                "插件已是最新版本".to_owned(),
+                format!("当前版本 v{installed}，GitHub 最新版本 v{latest}"),
+            ),
+            PluginUpdateState::Available(info) => (
+                format!("发现插件新版本 v{}", info.version),
+                format!("当前版本 v{installed}，可自动下载并更新"),
+            ),
+            PluginUpdateState::Downloading { version } => (
+                format!("正在更新至 v{version}"),
+                "正在下载并安装插件…".to_owned(),
+            ),
+            PluginUpdateState::Installed { version } => (
+                "插件已更新".to_owned(),
+                format!("已安装 v{version}，下次启动游戏时生效"),
+            ),
+            PluginUpdateState::Failed(error) => ("插件更新失败".to_owned(), error.clone()),
+        };
+
+        let actions: AnyElement = match &self.plugin_update {
+            PluginUpdateState::Checking => Button::new("plugin-update-checking".to_owned())
+                .label("检查中…")
+                .icon(IconName::RefreshCw)
+                .outline()
+                .disabled(true)
+                .into_any_element(),
+            PluginUpdateState::Downloading { .. } => {
+                Button::new("plugin-update-downloading".to_owned())
+                    .label("更新中…")
+                    .icon(IconName::Download)
+                    .outline()
+                    .disabled(true)
+                    .into_any_element()
+            }
+            PluginUpdateState::Available(info) => {
+                let can_download = info.download_url.is_some();
+                let release = info.clone();
+                let page = info.page_url.clone();
+                let view_install = view.clone();
+                let view_page = view.clone();
+                h_flex()
+                    .gap(px(8.))
+                    .flex_wrap()
+                    .child(
+                        Button::new("plugin-update-install".to_owned())
+                            .label(format!("更新到 v{}", release.version))
+                            .icon(IconName::Download)
+                            .primary()
+                            .disabled(!can_download)
+                            .on_click(move |_, _, cx| {
+                                let release = release.clone();
+                                view_install.update(cx, |this, cx| {
+                                    this.install_plugin_update(release, cx);
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new("plugin-update-release".to_owned())
+                            .label("查看发布页")
+                            .icon(IconName::ExternalLink)
+                            .ghost()
+                            .on_click(move |_, _, cx| {
+                                let page = page.clone();
+                                view_page.update(cx, |this, cx| {
+                                    this.open_plugin_url(page, "打开发布页失败", cx);
+                                });
+                            }),
+                    )
+                    .into_any_element()
+            }
+            _ => {
+                let label = match &self.plugin_update {
+                    PluginUpdateState::Failed(_) => "重试",
+                    _ => "检查更新",
+                };
+                let view_check = view.clone();
+                Button::new("plugin-update-check".to_owned())
+                    .label(label)
+                    .icon(IconName::RefreshCw)
+                    .outline()
+                    .on_click(move |_, _, cx| {
+                        view_check.update(cx, |this, cx| {
+                            this.check_plugin_update(false, cx);
+                        });
+                    })
+                    .into_any_element()
+            }
+        };
+
+        h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(10.))
+            .p(px(10.))
+            .rounded(px(12.))
+            .bg(p.card_alt)
+            .border_1()
+            .border_color(p.border)
+            .child(icon_tile(
+                IconName::Download,
+                p.accent_soft,
+                p.accent_bright,
+                30.,
+            ))
+            .child(
+                v_flex()
+                    .gap(px(1.))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().text_size(px(13.)).text_color(p.text).child(heading))
+                            .when(
+                                matches!(&self.plugin_update, PluginUpdateState::Available(_)),
+                                |el| el.child(chip("有新版本", p.orange_soft, p.orange)),
+                            ),
+                    )
+                    .child(muted_text(detail, p)),
+            )
+            .child(actions)
+            .into_any_element()
+    }
+
+    fn render_group_card(
+        &self,
+        view: &Entity<AppView>,
+        manifest: &PluginManifest,
+        group_title: &str,
+        items: &[&PluginItem],
+        compact_pairs: bool,
+        p: Palette,
+    ) -> AnyElement {
+        let mut rows: Vec<Vec<&PluginItem>> = Vec::new();
+        let mut pending: Vec<&PluginItem> = Vec::new();
+        for item in items {
+            if item.wide || !compact_pairs {
+                if !pending.is_empty() {
+                    rows.push(std::mem::take(&mut pending));
+                }
+                rows.push(vec![*item]);
+            } else {
+                pending.push(*item);
+                if pending.len() == 2 {
+                    rows.push(std::mem::take(&mut pending));
+                }
+            }
+        }
+        if !pending.is_empty() {
+            rows.push(pending);
+        }
+
+        let mut body = v_flex().w_full().gap(px(3.));
+        for row in rows {
+            let mut row_el = h_flex().w_full().items_center().gap(px(4.));
+            if row.len() == 2 {
+                for item in row {
+                    row_el = row_el.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(self.render_plugin_item(view, manifest, item, p)),
+                    );
+                }
+            } else {
+                row_el = row_el.child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.))
+                        .child(self.render_plugin_item(view, manifest, row[0], p)),
+                );
+            }
+            body = body.child(row_el);
+        }
+
+        let mut group_card = card(p).p(px(14.)).gap(px(8.));
+        if !group_title.is_empty() {
+            group_card = group_card.child(title(group_title.to_owned(), p));
+        }
+        group_card.child(body).into_any_element()
+    }
+
+    fn render_plugin_item(
+        &self,
+        view: &Entity<AppView>,
+        manifest: &PluginManifest,
+        item: &PluginItem,
+        p: Palette,
+    ) -> AnyElement {
+        match item.kind {
+            ItemKind::Bool => {
+                let checked = self.config.plugin_bool(&manifest.id, &item.key);
+                let view_click = view.clone();
+                let plugin_id = manifest.id.clone();
+                let key = item.key.clone();
+                let switch_id = format!("plugin-{}-{}", manifest.id, item.key);
+                plugin_row(p)
+                    .child(item_label(item, p))
+                    .child(
+                        Switch::new(switch_id)
+                            .small()
+                            .checked(checked)
+                            .on_click(move |value, _window, cx| {
+                                let value = *value;
+                                let plugin_id = plugin_id.clone();
+                                let key = key.clone();
+                                view_click.update(cx, |this, cx| {
+                                    this.set_plugin_value(&plugin_id, &key, Value::Bool(value));
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                    .into_any_element()
+            }
+            ItemKind::Number => {
+                let current = self.config.plugin_number(&manifest.id, &item.key);
+                let step = item.step.filter(|step| *step > 0.0).unwrap_or(1.0);
+                let min = item.min;
+                let max = item.max;
+                let view_dec = view.clone();
+                let view_inc = view.clone();
+                let dec_id = format!("plugin-{}-{}-dec", manifest.id, item.key);
+                let inc_id = format!("plugin-{}-{}-inc", manifest.id, item.key);
+                let pid_dec = manifest.id.clone();
+                let key_dec = item.key.clone();
+                let pid_inc = manifest.id.clone();
+                let key_inc = item.key.clone();
+                let dec = Button::new(dec_id)
+                    .label("−")
+                    .compact()
+                    .outline()
+                    .on_click(move |_, _, cx| {
+                        let plugin_id = pid_dec.clone();
+                        let key = key_dec.clone();
+                        view_dec.update(cx, |this, cx| {
+                            let mut next = this.config.plugin_number(&plugin_id, &key) - step;
+                            if let Some(min) = min {
+                                if next < min {
+                                    next = min;
+                                }
+                            }
+                            if let Some(max) = max {
+                                if next > max {
+                                    next = max;
+                                }
+                            }
+                            let rounded = (next * 1000.0).round() / 1000.0;
+                            this.set_plugin_value(&plugin_id, &key, Value::from(rounded));
+                            cx.notify();
+                        });
+                    });
+                let inc = Button::new(inc_id)
+                    .label("+")
+                    .compact()
+                    .outline()
+                    .on_click(move |_, _, cx| {
+                        let plugin_id = pid_inc.clone();
+                        let key = key_inc.clone();
+                        view_inc.update(cx, |this, cx| {
+                            let mut next = this.config.plugin_number(&plugin_id, &key) + step;
+                            if let Some(min) = min {
+                                if next < min {
+                                    next = min;
+                                }
+                            }
+                            if let Some(max) = max {
+                                if next > max {
+                                    next = max;
+                                }
+                            }
+                            let rounded = (next * 1000.0).round() / 1000.0;
+                            this.set_plugin_value(&plugin_id, &key, Value::from(rounded));
+                            cx.notify();
+                        });
+                    });
+                plugin_row(p)
+                    .child(item_label(item, p))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(dec)
+                            .child(
+                                div()
+                                    .min_w(px(64.))
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(6.))
+                                    .bg(p.chip_bg)
+                                    .text_center()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.accent2)
+                                    .child(format_item_number(item, current)),
+                            )
+                            .child(inc),
+                    )
+                    .into_any_element()
+            }
+            ItemKind::Text => {
+                let input_key = plugins::input_key(&manifest.id, &item.key);
+                v_flex()
+                    .w_full()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.muted)
+                            .child(item.label.clone()),
+                    )
+                    .when_some(
+                        self.launch.plugin_inputs.get(&input_key),
+                        |el, input| el.child(Input::new(input).w_full()),
+                    )
+                    .when(!item.desc.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(p.faint)
+                                .child(item.desc.clone()),
+                        )
+                    })
+                    .into_any_element()
+            }
+            ItemKind::Enum => {
+                let current = self.config.plugin_str(&manifest.id, &item.key);
+                let mut options_row = h_flex().items_center().gap(px(4.)).flex_wrap();
+                for (index, option) in item.options.iter().enumerate() {
+                    let active = plugins::loose_eq(
+                        &Value::String(current.clone()),
+                        &Value::String(option.value.clone()),
+                    );
+                    let view_opt = view.clone();
+                    let plugin_id = manifest.id.clone();
+                    let key = item.key.clone();
+                    let value = option.value.clone();
+                    let opt_id = format!("plugin-{}-{}-opt-{}", manifest.id, item.key, index);
+                    options_row = options_row.child(
+                        h_flex()
+                            .id(opt_id)
+                            .px(px(8.))
+                            .py(px(2.))
+                            .rounded(px(7.))
+                            .cursor_pointer()
+                            .text_size(px(11.))
+                            .when(active, |el| {
+                                el.bg(p.accent_soft)
+                                    .border_1()
+                                    .border_color(p.accent)
+                                    .text_color(p.accent_bright)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                            })
+                            .when(!active, |el| {
+                                el.bg(p.card_alt)
+                                    .border_1()
+                                    .border_color(p.border)
+                                    .text_color(p.muted)
+                            })
+                            .hover(move |style| style.border_color(p.border_strong).text_color(p.text))
+                            .child(option.label.clone())
+                            .on_click(move |_, _, cx| {
+                                let plugin_id = plugin_id.clone();
+                                let key = key.clone();
+                                let value = value.clone();
+                                view_opt.update(cx, |this, cx| {
+                                    this.set_plugin_value(&plugin_id, &key, Value::String(value));
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                plugin_row(p)
+                    .child(item_label(item, p))
+                    .child(options_row)
+                    .into_any_element()
+            }
+            ItemKind::Hotkey => {
+                let vk = self.config.plugin_i64(&manifest.id, &item.key) as i32;
+                self.render_hotkey_control(view, manifest, item, vk, p)
+            }
+        }
+    }
+
+    fn render_hotkey_control(
+        &self,
+        view: &Entity<AppView>,
+        manifest: &PluginManifest,
+        item: &PluginItem,
         value: i32,
         p: Palette,
     ) -> AnyElement {
-        let recording = self.launch.recording_hotkey == Some(target);
+        let plugin_id = manifest.id.clone();
+        let key = item.key.clone();
         let label = vk_display_name(value);
-        let view_start = view.clone();
-        let view_clear = view.clone();
-        let view_capture = view.clone();
-        let capture_id = format!("island-{}-key-capture", target.id());
-        let key_id = format!("island-{}-key", target.id());
-        let clear_id = format!("island-{}-key-clear", target.id());
+        let recording = matches!(
+            &self.launch.recording_plugin_key,
+            Some((record_plugin, record_key)) if record_plugin == &plugin_id && record_key == &key
+        );
+        let key_id = format!("plugin-{}-{}-key", manifest.id, item.key);
+        let capture_id = format!("plugin-{}-{}-key-capture", manifest.id, item.key);
+        let clear_id = format!("plugin-{}-{}-key-clear", manifest.id, item.key);
 
         let control = if recording {
+            let view_capture = view.clone();
+            let capture_plugin_id = plugin_id.clone();
+            let capture_key = key.clone();
             h_flex()
                 .id(capture_id)
                 .track_focus(&self.launch.hotkey_focus)
@@ -48,43 +683,48 @@ impl AppView {
                 .text_color(p.accent_bright)
                 .child("请按键…")
                 .on_key_down(move |event: &KeyDownEvent, _window, cx| {
-                    let key = event.keystroke.key.clone();
+                    let pressed = event.keystroke.key.clone();
                     let key_char = event.keystroke.key_char.clone();
+                    let plugin_id = capture_plugin_id.clone();
+                    let key = capture_key.clone();
                     view_capture.update(cx, |this, cx| {
-                        if this.launch.recording_hotkey != Some(target) {
+                        let still_recording = matches!(
+                            &this.launch.recording_plugin_key,
+                            Some((record_plugin, record_key)) if record_plugin == &plugin_id && record_key == &key
+                        );
+                        if !still_recording {
                             return;
                         }
-                        if key.eq_ignore_ascii_case("escape") {
-                            this.launch.recording_hotkey = None;
-                            this.notice = format!("已取消{}设置", target.label());
+                        if pressed.eq_ignore_ascii_case("escape") {
+                            this.launch.recording_plugin_key = None;
+                            this.notice =
+                                format!("已取消{}设置", plugins::item_label_text(&plugin_id, &key));
                             cx.notify();
                             return;
                         }
-                        if is_modifier_key(&key) {
+                        if is_modifier_key(&pressed) {
                             return;
                         }
-                        let Some(vk) = vk_from_gpui_key(&key, key_char.as_deref()) else {
-                            this.notice = format!("无法识别该按键：{key}");
+                        let Some(vk) = vk_from_gpui_key(&pressed, key_char.as_deref()) else {
+                            this.notice = format!("无法识别该按键：{pressed}");
                             cx.notify();
                             return;
                         };
-                        match target {
-                            HotkeyTarget::Combine => {
-                                this.config.launch.combine_menu_hotkey = vk as i32;
-                            }
-                            HotkeyTarget::ArtifactLock => {
-                                this.config.launch.artifact_lock_hotkey = vk as i32;
-                            }
-                        }
-                        this.launch.recording_hotkey = None;
-                        this.save_config();
-                        this.notice =
-                            format!("{}已设置为 {}", target.label(), vk_display_name(vk as i32));
+                        this.set_plugin_value(&plugin_id, &key, Value::from(vk as i64));
+                        this.launch.recording_plugin_key = None;
+                        this.notice = format!(
+                            "{}已设置为 {}",
+                            plugins::item_label_text(&plugin_id, &key),
+                            vk_display_name(vk as i32)
+                        );
                         cx.notify();
                     });
                 })
                 .into_any_element()
         } else {
+            let view_start = view.clone();
+            let start_plugin_id = plugin_id.clone();
+            let start_key = key.clone();
             h_flex()
                 .id(key_id)
                 .items_center()
@@ -103,8 +743,10 @@ impl AppView {
                 .hover(move |style| style.bg(p.card_hover).border_color(p.border_strong))
                 .child(label)
                 .on_click(move |_, window, cx| {
+                    let plugin_id = start_plugin_id.clone();
+                    let key = start_key.clone();
                     view_start.update(cx, |this, cx| {
-                        this.launch.recording_hotkey = Some(target);
+                        this.launch.recording_plugin_key = Some((plugin_id, key));
                         this.notice = "请按下要绑定的按键（Esc 取消）".to_owned();
                         let focus = this.launch.hotkey_focus.clone();
                         window.focus(&focus, cx);
@@ -114,679 +756,133 @@ impl AppView {
                 .into_any_element()
         };
 
-        h_flex()
-            .w_full()
-            .justify_between()
-            .items_center()
-            .gap(px(6.))
-            .px(px(8.))
-            .py(px(4.))
-            .rounded(px(8.))
-            .bg(p.card_alt)
-            .border_1()
-            .border_color(p.border)
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(p.text)
-                    .child(target.label()),
+        let clear_button = if value != 0 {
+            let view_clear = view.clone();
+            let clear_plugin_id = plugin_id.clone();
+            let clear_key = key.clone();
+            Some(
+                Button::new(clear_id)
+                    .label("×")
+                    .outline()
+                    .compact()
+                    .disabled(recording)
+                    .on_click(move |_, _, cx| {
+                        let plugin_id = clear_plugin_id.clone();
+                        let key = clear_key.clone();
+                        view_clear.update(cx, |this, cx| {
+                            this.set_plugin_value(&plugin_id, &key, Value::from(0i64));
+                            if matches!(
+                                &this.launch.recording_plugin_key,
+                                Some((record_plugin, record_key)) if record_plugin == &plugin_id && record_key == &key
+                            ) {
+                                this.launch.recording_plugin_key = None;
+                            }
+                            this.notice =
+                                format!("已清除{}", plugins::item_label_text(&plugin_id, &key));
+                            cx.notify();
+                        });
+                    }),
             )
+        } else {
+            None
+        };
+
+        plugin_row(p)
+            .child(item_label(item, p))
             .child(
                 h_flex()
                     .items_center()
                     .gap(px(4.))
                     .child(control)
-                    .when(value != 0, |el| {
-                        el.child(
-                            Button::new(clear_id)
-                                .label("×")
-                                .outline()
-                                .compact()
-                                .disabled(recording)
-                                .on_click(move |_, _, cx| {
-                                    view_clear.update(cx, |this, cx| {
-                                        match target {
-                                            HotkeyTarget::Combine => {
-                                                this.config.launch.combine_menu_hotkey = 0;
-                                            }
-                                            HotkeyTarget::ArtifactLock => {
-                                                this.config.launch.artifact_lock_hotkey = 0;
-                                            }
-                                        }
-                                        if this.launch.recording_hotkey == Some(target) {
-                                            this.launch.recording_hotkey = None;
-                                        }
-                                        this.save_config();
-                                        this.notice = format!("已清除{}", target.label());
-                                        cx.notify();
-                                    });
-                                }),
-                        )
-                    }),
+                    .when_some(clear_button, |el, button| el.child(button)),
             )
             .into_any_element()
     }
+}
 
-    pub(super) fn render_launch_island(&self, view: &Entity<AppView>, p: Palette) -> AnyElement {
-        let s = &self.config.launch;
-        let view_enable = view.clone();
+fn plugin_row(p: Palette) -> Div {
+    h_flex()
+        .w_full()
+        .justify_between()
+        .items_center()
+        .gap(px(6.))
+        .px(px(8.))
+        .py(px(4.))
+        .rounded(px(8.))
+        .bg(p.card_alt)
+        .border_1()
+        .border_color(p.border)
+}
 
-        let enable_card = card(p)
-            .p(px(12.))
-            .gap(px(0.))
-            .bg(gradient(135., p.card, p.card_alt))
-            .border_color(p.border_strong)
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(icon_tile(
-                        IconName::Zap,
-                        p.accent_soft,
-                        p.accent_bright,
-                        32.,
-                    ))
-                    .child(
-                        v_flex()
-                            .gap(px(1.))
-                            .flex_1()
-                            .min_w(px(0.))
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text)
-                                    .child("游戏增强"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(p.muted)
-                                    .child("启动时启用视野、帧率、界面等增强选项"),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(div().text_size(px(12.)).text_color(p.muted).child("启用"))
-                            .child(
-                                Switch::new("island-enabled")
-                                    .small()
-                                    .checked(s.island_enabled)
-                                    .on_click(move |value, _window, cx| {
-                                        let value = *value;
-                                        view_enable.update(cx, |this, cx| {
-                                            this.config.launch.island_enabled = value;
-                                            this.save_config();
-                                            cx.notify();
-                                        });
-                                    }),
-                            ),
-                    ),
-            );
-
-        let col1 = v_flex()
-            .flex_1()
-            .min_w(px(0.))
-            .gap(px(10.))
-            .child(
-                card(p)
-                    .p(px(14.))
-                    .gap(px(8.))
-                    .child(title("渲染", p))
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap(px(3.))
-                            .child(compact_switch(
-                                "island-fov",
-                                "视野",
-                                s.fov_enabled,
-                                view,
-                                |s| &mut s.fov_enabled,
-                                p,
-                            ))
-                            .child(compact_stepper(
-                                "island-fov-value",
-                                "调整视野",
-                                format!("{:.0}°", s.target_fov),
-                                view,
-                                step_fov,
-                                p,
-                            ))
-                            .child(compact_switch(
-                                "island-perspective",
-                                "反角色虚化",
-                                s.disable_player_perspective,
-                                view,
-                                |s| &mut s.disable_player_perspective,
-                                p,
-                            ))
-                            .child(compact_switch(
-                                "island-dive",
-                                "移除水下马赛克",
-                                s.disable_player_dive_mosaic,
-                                view,
-                                |s| &mut s.disable_player_dive_mosaic,
-                                p,
-                            ))
-                            .child(compact_switch(
-                                "island-fog",
-                                "移除迷雾",
-                                s.disable_fog,
-                                view,
-                                |s| &mut s.disable_fog,
-                                p,
-                            ))
-                            .child(compact_switch(
-                                "island-grass",
-                                "隐藏草地",
-                                s.hide_grass,
-                                view,
-                                |s| &mut s.hide_grass,
-                                p,
-                            ))
-                            .child(compact_switch(
-                                "island-damage",
-                                "移除战斗伤害跳字",
-                                s.disable_show_damage_text,
-                                view,
-                                |s| &mut s.disable_show_damage_text,
-                                p,
-                            ))
-                            .child(compact_switch(
-                                "island-camera-move",
-                                "移除元素爆发镜头特写",
-                                s.disable_event_camera_move,
-                                view,
-                                |s| &mut s.disable_event_camera_move,
-                                p,
-                            )),
-                    ),
+fn item_label(item: &PluginItem, p: Palette) -> Div {
+    v_flex()
+        .gap(px(1.))
+        .min_w(px(0.))
+        .flex_1()
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(p.text)
+                .child(item.label.clone()),
+        )
+        .when(!item.desc.is_empty(), |el| {
+            el.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(p.muted)
+                    .child(item.desc.clone()),
             )
-            .child(
-                card(p)
-                    .p(px(14.))
-                    .gap(px(8.))
-                    .child(title("帧率", p))
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap(px(3.))
-                            .child(compact_switch(
-                                "island-fps",
-                                "帧率",
-                                s.fps_enabled,
-                                view,
-                                |s| &mut s.fps_enabled,
-                                p,
-                            ))
-                            .child(compact_stepper(
-                                "island-fps-value",
-                                "目标帧率",
-                                format!("{} FPS", s.target_fps),
-                                view,
-                                step_fps,
-                                p,
-                            ))
-                            .child(compact_switch(
-                                "island-bg-fps",
-                                "后台限帧",
-                                s.background_fps_enabled,
-                                view,
-                                |s| &mut s.background_fps_enabled,
-                                p,
-                            ))
-                            .child(compact_stepper(
-                                "island-bg-fps-value",
-                                "后台目标帧率",
-                                format!("{} FPS", s.background_fps),
-                                view,
-                                step_bg_fps,
-                                p,
-                            )),
-                    ),
-            );
+        })
+}
 
-        let col2 = v_flex().flex_1().min_w(px(0.)).gap(px(10.)).child(
-            card(p)
-                .p(px(14.))
-                .gap(px(8.))
-                .child(title("行为", p))
-                .child(
-                    v_flex()
-                        .w_full()
-                        .gap(px(3.))
-                        .child(compact_switch(
-                            "island-quest",
-                            "关闭地图横幅",
-                            s.hide_quest_banner,
-                            view,
-                            |s| &mut s.hide_quest_banner,
-                            p,
-                        ))
-                        .child(compact_switch(
-                            "island-paimon",
-                            "显示派蒙",
-                            s.display_paimon,
-                            view,
-                            |s| &mut s.display_paimon,
-                            p,
-                        ))
-                        .child(compact_switch(
-                            "island-player-info",
-                            "隐藏玩家信息",
-                            s.hide_player_info,
-                            view,
-                            |s| &mut s.hide_player_info,
-                            p,
-                        ))
-                        .child(compact_switch(
-                            "island-fast-skip",
-                            "移除对话跳过冷却",
-                            s.fast_skip_talk,
-                            view,
-                            |s| &mut s.fast_skip_talk,
-                            p,
-                        ))
-                        .child(compact_switch(
-                            "island-team-progress",
-                            "移除队伍配置进度条",
-                            s.remove_open_team_progress,
-                            view,
-                            |s| &mut s.remove_open_team_progress,
-                            p,
-                        ))
-                        .child(compact_switch(
-                            "island-clock-speed",
-                            "移除调整时间动画",
-                            s.enable_in_level_clock_page_speed_up,
-                            view,
-                            |s| &mut s.enable_in_level_clock_page_speed_up,
-                            p,
-                        ))
-                        .child(compact_switch(
-                            "island-gamepad",
-                            "手柄热切换",
-                            s.gamepad_hot_switch_enabled,
-                            view,
-                            |s| &mut s.gamepad_hot_switch_enabled,
-                            p,
-                        ))
-                        .child(compact_switch(
-                            "island-combine",
-                            "重定向合成",
-                            s.redirect_combine_entry,
-                            view,
-                            |s| &mut s.redirect_combine_entry,
-                            p,
-                        ))
-                        .child(self.render_hotkey_control(
-                            view,
-                            HotkeyTarget::Combine,
-                            s.combine_menu_hotkey,
-                            p,
-                        ))
-                        .child(self.render_hotkey_control(
-                            view,
-                            HotkeyTarget::ArtifactLock,
-                            s.artifact_lock_hotkey,
-                            p,
-                        ))
-                        .child(compact_switch(
-                            "island-catherine",
-                            "凯瑟琳重定向",
-                            s.redirect_catherine,
-                            view,
-                            |s| &mut s.redirect_catherine,
-                            p,
-                        ))
-                        .child(compact_switch(
-                            "island-weakmap",
-                            "允许在秘境中打开地图",
-                            s.weak_map_check,
-                            view,
-                            |s| &mut s.weak_map_check,
-                            p,
-                        ))
-                        .child(compact_switch(
-                            "island-legacy-paimon",
-                            "旧版派蒙菜单",
-                            s.legacy_paimon_menu,
-                            view,
-                            |s| &mut s.legacy_paimon_menu,
-                            p,
-                        ))
-                        .child(compact_switch(
-                            "island-debug",
-                            "调试模式",
-                            s.debug_mode,
-                            view,
-                            |s| &mut s.debug_mode,
-                            p,
-                        )),
-                ),
-        );
-
-        let preset = s.autopickup_preset.clamp(1, 3);
-        let preset_input = match preset {
-            2 => &self.launch.autopickup_input2,
-            3 => &self.launch.autopickup_input3,
-            _ => &self.launch.autopickup_input1,
-        };
-        let preset_tab = |target: i32| -> AnyElement {
-            let active = preset == target;
-            let view_btn = view.clone();
-            h_flex()
-                .id(("autopickup-preset", target as usize))
-                .px(px(7.))
-                .py(px(2.))
-                .rounded(px(7.))
-                .cursor_pointer()
-                .text_size(px(11.))
-                .when(active, |el| {
-                    el.bg(p.accent_soft)
-                        .border_1()
-                        .border_color(p.accent)
-                        .text_color(p.accent_bright)
-                        .font_weight(FontWeight::SEMIBOLD)
-                })
-                .when(!active, |el| {
-                    el.bg(p.card_alt)
-                        .border_1()
-                        .border_color(p.border)
-                        .text_color(p.muted)
-                })
-                .hover(move |style| style.border_color(p.border_strong).text_color(p.text))
-                .child(format!("{target}"))
-                .on_click(move |_, _, cx| {
-                    view_btn.update(cx, |this, cx| {
-                        this.config.launch.autopickup_preset = target;
-                        this.save_config();
-                        cx.notify();
-                    });
-                })
-                .into_any_element()
-        };
-
-        let col3 = v_flex()
-            .flex_1()
-            .min_w(px(0.))
-            .gap(px(10.))
-            .child(
-                card(p)
-                    .p(px(14.))
-                    .gap(px(8.))
-                    .child(title("副本奖励", p))
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap(px(3.))
-                            .child(compact_switch(
-                                "island-resin-original",
-                                "使用原粹树脂领取奖励",
-                                s.resin_original,
-                                view,
-                                |s| &mut s.resin_original,
-                                p,
-                            ))
-                            .child(compact_switch(
-                                "island-resin-primogem",
-                                "使用原石领取奖励",
-                                s.resin_primogem,
-                                view,
-                                |s| &mut s.resin_primogem,
-                                p,
-                            ))
-                            .child(compact_switch(
-                                "island-resin-fragile",
-                                "使用脆弱树脂领取奖励",
-                                s.resin_fragile,
-                                view,
-                                |s| &mut s.resin_fragile,
-                                p,
-                            ))
-                            .child(compact_switch(
-                                "island-resin-transient",
-                                "使用须臾树脂领取奖励",
-                                s.resin_transient,
-                                view,
-                                |s| &mut s.resin_transient,
-                                p,
-                            ))
-                            .child(compact_switch(
-                                "island-resin-condensed",
-                                "使用浓缩树脂领取奖励",
-                                s.resin_condensed,
-                                view,
-                                |s| &mut s.resin_condensed,
-                                p,
-                            )),
-                    ),
-            )
-            .child(
-                card(p)
-                    .p(px(14.))
-                    .gap(px(7.))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .gap(px(6.))
-                            .flex_wrap()
-                            .child(title("自动拾取", p)),
-                    )
-                    .child(compact_switch(
-                        "autopickup-enabled",
-                        "启用自动拾取",
-                        s.autopickup_enabled,
-                        view,
-                        |s| &mut s.autopickup_enabled,
-                        p,
-                    ))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(div().flex_1().min_w(px(0.)).child(compact_switch(
-                                "autopickup-star1",
-                                "1星掉落物",
-                                s.autopickup_star1,
-                                view,
-                                |s| &mut s.autopickup_star1,
-                                p,
-                            )))
-                            .child(div().flex_1().min_w(px(0.)).child(compact_switch(
-                                "autopickup-star2",
-                                "2星掉落物",
-                                s.autopickup_star2,
-                                view,
-                                |s| &mut s.autopickup_star2,
-                                p,
-                            ))),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(div().flex_1().min_w(px(0.)).child(compact_switch(
-                                "autopickup-star3",
-                                "3星掉落物",
-                                s.autopickup_star3,
-                                view,
-                                |s| &mut s.autopickup_star3,
-                                p,
-                            )))
-                            .child(div().flex_1().min_w(px(0.)).child(compact_switch(
-                                "autopickup-star4",
-                                "4星掉落物",
-                                s.autopickup_star4,
-                                view,
-                                |s| &mut s.autopickup_star4,
-                                p,
-                            ))),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(div().flex_1().min_w(px(0.)).child(compact_switch(
-                                "autopickup-artifact",
-                                "圣遗物",
-                                s.autopickup_artifact,
-                                view,
-                                |s| &mut s.autopickup_artifact,
-                                p,
-                            )))
-                            .child(div().flex_1().min_w(px(0.)).child(compact_switch(
-                                "autopickup-collectible",
-                                "采集物品",
-                                s.autopickup_collectible,
-                                view,
-                                |s| &mut s.autopickup_collectible,
-                                p,
-                            ))),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(p.muted)
-                                    .child("黑名单预设"),
-                            )
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .child(preset_tab(1))
-                                    .child(preset_tab(2))
-                                    .child(preset_tab(3)),
-                            ),
-                    )
-                    .child(Input::new(preset_input).w_full())
-                    .child(
-                        div()
-                            .text_size(px(10.5))
-                            .text_color(p.faint)
-                            .child("物品名用空格分隔，留空不拦截"),
-                    ),
-            );
-
-        v_flex()
-            .w_full()
-            .gap(px(12.))
-            .child(enable_card)
-            .child(
-                h_flex()
-                    .w_full()
-                    .items_start()
-                    .gap(px(12.))
-                    .child(col1)
-                    .child(col2)
-                    .child(col3),
-            )
-            .child({
-                let view_cd = view.clone();
-                card(p)
-                    .p(px(12.))
-                    .gap(px(7.))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .items_center()
-                            .gap(px(8.))
-                            .flex_wrap()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(title("显示全队技能CD", p))
-                                    .child(chip("第三方 · 风间千雪", p.chip_bg, p.muted)),
-                            )
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(
-                                        div().text_size(px(11.)).text_color(p.muted).child("启用"),
-                                    )
-                                    .child(
-                                        Switch::new("skill-cd-enabled")
-                                            .small()
-                                            .checked(s.skill_cd_enabled)
-                                            .on_click(move |value, _window, cx| {
-                                                let value = *value;
-                                                view_cd.update(cx, |this, cx| {
-                                                    this.config.launch.skill_cd_enabled = value;
-                                                    this.save_config();
-                                                    cx.notify();
-                                                });
-                                            }),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap(px(6.))
-                            .flex_wrap()
-                            .child(div().min_w(px(150.)).flex_1().child(compact_switch(
-                                "skill-cd-skill",
-                                "显示元素战技CD",
-                                s.skill_cd_skill,
-                                view,
-                                |s| &mut s.skill_cd_skill,
-                                p,
-                            )))
-                            .child(div().min_w(px(150.)).flex_1().child(compact_switch(
-                                "skill-cd-burst",
-                                "显示元素爆发CD",
-                                s.skill_cd_burst,
-                                view,
-                                |s| &mut s.skill_cd_burst,
-                                p,
-                            )))
-                            .child(div().min_w(px(150.)).flex_1().child(compact_switch(
-                                "skill-cd-charge",
-                                "显示战技充能次数",
-                                s.skill_cd_charge,
-                                view,
-                                |s| &mut s.skill_cd_charge,
-                                p,
-                            )))
-                            .child(div().min_w(px(150.)).flex_1().child(compact_switch(
-                                "skill-cd-energy",
-                                "显示元素爆发充能",
-                                s.skill_cd_energy,
-                                view,
-                                |s| &mut s.skill_cd_energy,
-                                p,
-                            )))
-                            .child(div().min_w(px(150.)).flex_1().child(compact_switch(
-                                "skill-cd-always-icon",
-                                "始终显示元素爆发图标",
-                                s.skill_cd_always_icon,
-                                view,
-                                |s| &mut s.skill_cd_always_icon,
-                                p,
-                            ))),
-                    )
-            })
-            .into_any_element()
+fn plugin_icon(name: &str) -> IconName {
+    match name {
+        "zap" => IconName::Zap,
+        "clock" => IconName::Clock,
+        "sparkles" => IconName::Sparkles,
+        "gamepad" => IconName::Gamepad2,
+        "list" => IconName::ListClock,
+        "sliders" => IconName::SlidersHorizontal,
+        _ => IconName::Sparkles,
     }
+}
+
+fn format_item_number(item: &PluginItem, value: f64) -> String {
+    let decimals = item.decimals.unwrap_or(0) as usize;
+    format!("{:.*}{}", decimals, value, item.unit)
+}
+
+fn collect_visible_groups<'a>(
+    manifest: &'a PluginManifest,
+    plugin_map: &plugins::PluginMap,
+) -> Vec<(String, Vec<&'a PluginItem>)> {
+    let mut groups: Vec<(String, Vec<&'a PluginItem>)> = Vec::new();
+    for group in &manifest.groups {
+        let items: Vec<&PluginItem> = manifest
+            .items
+            .iter()
+            .filter(|item| item.group.as_deref() == Some(group.id.as_str()))
+            .filter(|item| plugins::item_visible_with(manifest, plugin_map, item))
+            .collect();
+        if !items.is_empty() {
+            groups.push((group.title.clone(), items));
+        }
+    }
+    let ungrouped: Vec<&PluginItem> = manifest
+        .items
+        .iter()
+        .filter(|item| {
+            item.group
+                .as_deref()
+                .map(|group| !manifest.groups.iter().any(|known| known.id == group))
+                .unwrap_or(true)
+        })
+        .filter(|item| plugins::item_visible_with(manifest, plugin_map, item))
+        .collect();
+    if !ungrouped.is_empty() {
+        groups.push((String::new(), ungrouped));
+    }
+    groups
 }
 
 fn is_modifier_key(key: &str) -> bool {
@@ -943,14 +1039,4 @@ fn vk_display_name(vk: i32) -> String {
         0xDE => "'".to_owned(),
         other => format!("VK 0x{other:02X}"),
     }
-}
-
-fn step_fov(settings: &mut LaunchSettings, delta: i32) {
-    settings.target_fov = (settings.target_fov + delta as f32 * 5.0).clamp(20.0, 120.0);
-}
-fn step_fps(settings: &mut LaunchSettings, delta: i32) {
-    settings.target_fps = (settings.target_fps + delta * 5).clamp(1, 1000);
-}
-fn step_bg_fps(settings: &mut LaunchSettings, delta: i32) {
-    settings.background_fps = (settings.background_fps + delta).clamp(1, 120);
 }

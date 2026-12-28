@@ -4,6 +4,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::paths;
 
@@ -20,6 +21,8 @@ pub struct AppConfig {
     pub delayed_on_game_launch: bool,
     pub delayed_programs: Vec<DelayedProgram>,
     pub launch: LaunchSettings,
+    /// 插件配置：键为插件 ID，值包含启用状态与配置项键值
+    pub plugins: HashMap<String, PluginConfig>,
     /// 已登录的米游社账号（含凭据与角色列表）
     pub users: Vec<HostedUser>,
     pub selected_mid: String,
@@ -46,6 +49,7 @@ impl Default for AppConfig {
             delayed_on_game_launch: false,
             delayed_programs: Vec::new(),
             launch: LaunchSettings::default(),
+            plugins: HashMap::new(),
             users: Vec::new(),
             selected_mid: String::new(),
             selected_game_uid: String::new(),
@@ -60,10 +64,15 @@ impl Default for AppConfig {
 impl AppConfig {
     pub fn load() -> Self {
         let path = paths::config_path();
-        match fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
-            Err(_) => Self::default(),
+        let Ok(text) = fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        let raw: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let mut config: Self = serde_json::from_value(raw.clone()).unwrap_or_default();
+        if migrate_legacy_plugins(&mut config, &raw) {
+            let _ = config.save();
         }
+        config
     }
 
     pub fn save(&self) -> Result<()> {
@@ -87,6 +96,58 @@ impl AppConfig {
 
     pub fn set_data_dir(&mut self, path: &Path) {
         self.data_dir = path.to_string_lossy().into_owned();
+    }
+
+    // ---- 插件配置辅助 ----
+
+    pub fn plugin_state_mut(&mut self, id: &str) -> &mut PluginConfig {
+        if !self.plugins.contains_key(id) {
+            let default_enabled = crate::plugins::manifest(id)
+                .map(|manifest| manifest.default_enabled)
+                .unwrap_or(false);
+            self.plugins.insert(
+                id.to_owned(),
+                PluginConfig {
+                    enabled: default_enabled,
+                    values: Map::new(),
+                },
+            );
+        }
+        self.plugins
+            .get_mut(id)
+            .expect("plugin state must exist after insert")
+    }
+
+    pub fn plugin_enabled(&self, id: &str) -> bool {
+        crate::plugins::enabled_in(&self.plugins, id)
+    }
+
+    pub fn plugin_value(&self, id: &str, key: &str) -> Value {
+        crate::plugins::value_of(&self.plugins, id, key)
+    }
+
+    pub fn plugin_bool(&self, id: &str, key: &str) -> bool {
+        crate::plugins::bool_of(&self.plugins, id, key)
+    }
+
+    pub fn plugin_number(&self, id: &str, key: &str) -> f64 {
+        crate::plugins::number_of(&self.plugins, id, key)
+    }
+
+    pub fn plugin_i64(&self, id: &str, key: &str) -> i64 {
+        crate::plugins::int_of(&self.plugins, id, key)
+    }
+
+    pub fn plugin_str(&self, id: &str, key: &str) -> String {
+        crate::plugins::str_of(&self.plugins, id, key)
+    }
+
+    pub fn set_plugin_enabled(&mut self, id: &str, enabled: bool) {
+        self.plugin_state_mut(id).enabled = enabled;
+    }
+
+    pub fn set_plugin_value(&mut self, id: &str, key: &str, value: Value) {
+        self.plugin_state_mut(id).values.insert(key.to_owned(), value);
     }
 
     pub fn selected_user(&self) -> Option<&HostedUser> {
@@ -149,6 +210,129 @@ impl AppConfig {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
+pub struct PluginConfig {
+    pub enabled: bool,
+    pub values: Map<String, Value>,
+}
+
+/// 把旧版 `LaunchSettings` 中的插件字段迁移到 `plugins` 键值配置。
+/// 仅当配置文件中没有 `plugins` 且存在旧字段时执行一次。
+fn migrate_legacy_plugins(config: &mut AppConfig, raw: &Value) -> bool {
+    let Some(launch) = raw.get("launch") else {
+        return false;
+    };
+    if raw.get("plugins").map(Value::is_object).unwrap_or(false) {
+        return false;
+    }
+
+    let mut changed = false;
+
+    // 插件总开关
+    for (field, plugin) in [
+        ("island_enabled", "island"),
+        ("autopickup_enabled", "autopickup"),
+        ("skill_cd_enabled", "displaycd"),
+    ] {
+        if let Some(value) = launch.get(field).and_then(Value::as_bool) {
+            config.set_plugin_enabled(plugin, value);
+            changed = true;
+        }
+    }
+
+    // 布尔配置项
+    const BOOL_FIELDS: &[(&str, &str, &str)] = &[
+        ("island", "island", "fov_enabled"),
+        ("island", "island", "disable_player_perspective"),
+        ("island", "island", "disable_player_dive_mosaic"),
+        ("island", "island", "disable_fog"),
+        ("island", "island", "hide_grass"),
+        ("island", "island", "disable_show_damage_text"),
+        ("island", "island", "disable_event_camera_move"),
+        ("island", "island", "fps_enabled"),
+        ("island", "island", "background_fps_enabled"),
+        ("island", "island", "remove_open_team_progress"),
+        ("island", "island", "hide_quest_banner"),
+        ("island", "island", "display_paimon"),
+        ("island", "island", "hide_player_info"),
+        ("island", "island", "fast_skip_talk"),
+        ("island", "island", "enable_in_level_clock_page_speed_up"),
+        ("island", "island", "gamepad_hot_switch_enabled"),
+        ("island", "island", "redirect_combine_entry"),
+        ("island", "island", "redirect_catherine"),
+        ("island", "island", "weak_map_check"),
+        ("island", "island", "legacy_paimon_menu"),
+        ("island", "island", "debug_mode"),
+        ("island", "island", "resin_original"),
+        ("island", "island", "resin_primogem"),
+        ("island", "island", "resin_fragile"),
+        ("island", "island", "resin_transient"),
+        ("island", "island", "resin_condensed"),
+        ("autopickup", "autopickup", "autopickup_star1"),
+        ("autopickup", "autopickup", "autopickup_star2"),
+        ("autopickup", "autopickup", "autopickup_star3"),
+        ("autopickup", "autopickup", "autopickup_star4"),
+        ("autopickup", "autopickup", "autopickup_artifact"),
+        ("autopickup", "autopickup", "autopickup_collectible"),
+        ("displaycd", "displaycd", "skill_cd_skill"),
+        ("displaycd", "displaycd", "skill_cd_burst"),
+        ("displaycd", "displaycd", "skill_cd_charge"),
+        ("displaycd", "displaycd", "skill_cd_energy"),
+        ("displaycd", "displaycd", "skill_cd_always_icon"),
+    ];
+    for (field, plugin, key) in BOOL_FIELDS {
+        if let Some(value) = launch.get(*field).and_then(Value::as_bool) {
+            config.set_plugin_value(plugin, key, Value::Bool(value));
+            changed = true;
+        }
+    }
+
+    // 数值配置项
+    const NUMBER_FIELDS: &[(&str, &str, &str)] = &[
+        ("island", "island", "target_fov"),
+        ("island", "island", "target_fps"),
+        ("island", "island", "background_fps"),
+        ("island", "island", "combine_menu_hotkey"),
+        ("island", "island", "artifact_lock_hotkey"),
+    ];
+    for (field, plugin, key) in NUMBER_FIELDS {
+        if let Some(number) = launch.get(*field).and_then(Value::as_f64) {
+            let value = if *key == "target_fov" {
+                Value::from(number)
+            } else {
+                Value::from(number.round() as i64)
+            };
+            config.set_plugin_value(plugin, key, value);
+            changed = true;
+        }
+    }
+
+    // 自动拾取黑名单预设（旧版为 1..=3 的整数）
+    if let Some(preset) = launch.get("autopickup_preset").and_then(Value::as_i64) {
+        config.set_plugin_value(
+            "autopickup",
+            "autopickup_preset",
+            Value::String(preset.clamp(1, 3).to_string()),
+        );
+        changed = true;
+    }
+
+    // 字符串配置项
+    for (field, plugin, key) in [
+        ("autopickup_blacklist1", "autopickup", "autopickup_blacklist1"),
+        ("autopickup_blacklist2", "autopickup", "autopickup_blacklist2"),
+        ("autopickup_blacklist3", "autopickup", "autopickup_blacklist3"),
+    ] {
+        if let Some(text) = launch.get(field).and_then(Value::as_str) {
+            config.set_plugin_value(plugin, key, Value::String(text.to_owned()));
+            changed = true;
+        }
+    }
+
+    changed
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HostedUser {
     pub mid: String,
     pub aid: String,
@@ -196,6 +380,7 @@ impl Default for DelayedProgram {
     }
 }
 
+/// 与具体插件无关的启动设置；插件相关的开关和配置项保存在 `AppConfig.plugins`。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LaunchSettings {
@@ -207,26 +392,6 @@ pub struct LaunchSettings {
     pub bettergi_enabled: bool,
     /// BetterGI 可执行文件路径；为空时通过 bettergi://start 启动
     pub bettergi_path: String,
-    /// 启用自动拾取
-    pub autopickup_enabled: bool,
-    pub autopickup_star1: bool,
-    pub autopickup_star2: bool,
-    pub autopickup_star3: bool,
-    pub autopickup_star4: bool,
-    pub autopickup_artifact: bool,
-    pub autopickup_collectible: bool,
-    /// 黑名单预设 1/2/3
-    pub autopickup_preset: i32,
-    pub autopickup_blacklist1: String,
-    pub autopickup_blacklist2: String,
-    pub autopickup_blacklist3: String,
-    /// 启用显示全队技能 CD 插件（来自芙芙启动器，作者：风间千雪）
-    pub skill_cd_enabled: bool,
-    pub skill_cd_skill: bool,
-    pub skill_cd_burst: bool,
-    pub skill_cd_charge: bool,
-    pub skill_cd_energy: bool,
-    pub skill_cd_always_icon: bool,
 
     // 基础启动参数
     pub fullscreen: bool,
@@ -241,40 +406,6 @@ pub struct LaunchSettings {
     pub platform_enabled: bool,
     pub platform_type: String,
     pub using_touch_screen: bool,
-
-    // Island 注入
-    pub island_enabled: bool,
-    pub fov_enabled: bool,
-    pub target_fov: f32,
-    pub disable_player_perspective: bool,
-    pub disable_player_dive_mosaic: bool,
-    pub disable_fog: bool,
-    pub fps_enabled: bool,
-    pub target_fps: i32,
-    pub background_fps_enabled: bool,
-    pub background_fps: i32,
-    pub remove_open_team_progress: bool,
-    pub enable_in_level_clock_page_speed_up: bool,
-    pub hide_quest_banner: bool,
-    pub disable_event_camera_move: bool,
-    pub disable_show_damage_text: bool,
-    pub gamepad_hot_switch_enabled: bool,
-    pub redirect_combine_entry: bool,
-    pub combine_menu_hotkey: i32,
-    pub artifact_lock_hotkey: i32,
-    pub weak_map_check: bool,
-    pub display_paimon: bool,
-    pub debug_mode: bool,
-    pub hide_player_info: bool,
-    pub hide_grass: bool,
-    pub fast_skip_talk: bool,
-    pub redirect_catherine: bool,
-    pub legacy_paimon_menu: bool,
-    pub resin_original: bool,
-    pub resin_primogem: bool,
-    pub resin_fragile: bool,
-    pub resin_transient: bool,
-    pub resin_condensed: bool,
 }
 
 impl Default for LaunchSettings {
@@ -284,23 +415,6 @@ impl Default for LaunchSettings {
             use_hoyolab_account: false,
             bettergi_enabled: false,
             bettergi_path: String::new(),
-            autopickup_enabled: false,
-            autopickup_star1: true,
-            autopickup_star2: true,
-            autopickup_star3: true,
-            autopickup_star4: true,
-            autopickup_artifact: true,
-            autopickup_collectible: true,
-            autopickup_preset: 1,
-            autopickup_blacklist1: String::new(),
-            autopickup_blacklist2: String::new(),
-            autopickup_blacklist3: String::new(),
-            skill_cd_enabled: false,
-            skill_cd_skill: true,
-            skill_cd_burst: true,
-            skill_cd_charge: true,
-            skill_cd_energy: true,
-            skill_cd_always_icon: false,
             fullscreen: true,
             borderless: false,
             exclusive: false,
@@ -313,39 +427,52 @@ impl Default for LaunchSettings {
             platform_enabled: false,
             platform_type: "PC".to_owned(),
             using_touch_screen: false,
-
-            island_enabled: false,
-            fov_enabled: true,
-            target_fov: 45.0,
-            disable_player_perspective: true,
-            disable_player_dive_mosaic: false,
-            disable_fog: false,
-            fps_enabled: true,
-            target_fps: 60,
-            background_fps_enabled: false,
-            background_fps: 3,
-            remove_open_team_progress: false,
-            enable_in_level_clock_page_speed_up: false,
-            hide_quest_banner: false,
-            disable_event_camera_move: false,
-            disable_show_damage_text: false,
-            gamepad_hot_switch_enabled: false,
-            redirect_combine_entry: false,
-            combine_menu_hotkey: 0,
-            artifact_lock_hotkey: 0,
-            weak_map_check: false,
-            display_paimon: false,
-            debug_mode: false,
-            hide_player_info: false,
-            hide_grass: false,
-            fast_skip_talk: false,
-            redirect_catherine: false,
-            legacy_paimon_menu: false,
-            resin_original: true,
-            resin_primogem: true,
-            resin_fragile: true,
-            resin_transient: true,
-            resin_condensed: true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_legacy_launch_plugins() {
+        let raw: Value = serde_json::json!({
+            "launch": {
+                "island_enabled": true,
+                "autopickup_enabled": true,
+                "skill_cd_enabled": false,
+                "target_fov": 60.0,
+                "target_fps": 120,
+                "background_fps": 15,
+                "combine_menu_hotkey": 0x70,
+                "autopickup_preset": 2,
+                "autopickup_star1": false,
+                "autopickup_blacklist2": "异界生命核 混沌炉心",
+                "skill_cd_burst": false
+            }
+        });
+        let mut config: AppConfig = serde_json::from_value(raw.clone()).unwrap_or_default();
+        assert!(migrate_legacy_plugins(&mut config, &raw));
+        assert!(config.plugin_enabled("island"));
+        assert!(config.plugin_enabled("autopickup"));
+        assert!(!config.plugin_enabled("displaycd"));
+        assert_eq!(config.plugin_number("island", "target_fov"), 60.0);
+        assert_eq!(config.plugin_i64("island", "target_fps"), 120);
+        assert_eq!(config.plugin_i64("island", "background_fps"), 15);
+        assert_eq!(config.plugin_i64("island", "combine_menu_hotkey"), 0x70);
+        assert_eq!(config.plugin_str("autopickup", "autopickup_preset"), "2");
+        assert!(!config.plugin_bool("autopickup", "autopickup_star1"));
+        assert_eq!(
+            config.plugin_str("autopickup", "autopickup_blacklist2"),
+            "异界生命核 混沌炉心"
+        );
+        assert!(!config.plugin_bool("displaycd", "skill_cd_burst"));
+
+        // 新格式配置已包含 plugins 时不再迁移
+        let raw_new: Value = serde_json::json!({ "plugins": { "island": { "enabled": false } }, "launch": { "island_enabled": true } });
+        let mut config_new: AppConfig = serde_json::from_value(raw_new.clone()).unwrap_or_default();
+        assert!(!migrate_legacy_plugins(&mut config_new, &raw_new));
+        assert!(!config_new.plugin_enabled("island"));
     }
 }

@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "id": "displaycd",
+  "name": "显示全队技能CD",
+  "short_name": "技能CD",
+  "description": "可显示前后台角色技能的剩余冷却时间和充能进度",
+  "author": "第三方 · 风间千雪",
+  "icon": "clock",
+  "default_enabled": false,
+  "bind": {
+    "kind": "external_ini",
+    "dll": "DisplayCD.dll",
+    "subdir": "DisplayCD",
+    "display_name": "显示全队技能CD",
+    "description": "可显示前后台角色技能的剩余冷却时间和充能进度",
+    "developer": "风间千雪",
+    "version": "1.1.8",
+    "game_version": "7.3"
+  },
+  "groups": [
+    { "id": "options", "title": "显示选项" }
+  ],
+  "items": [
+    { "key": "skill_cd_skill", "label": "显示元素战技CD", "type": "bool", "default": true, "group": "options", "ini_section": "ShowElementalSkillCD" },
+    { "key": "skill_cd_burst", "label": "显示元素爆发CD", "type": "bool", "default": true, "group": "options", "ini_section": "ShowElementalBurstCD" },
+    { "key": "skill_cd_charge", "label": "显示战技充能次数", "type": "bool", "default": true, "group": "options", "ini_section": "ShowChargeIndicators" },
+    { "key": "skill_cd_energy", "label": "显示元素爆发充能", "type": "bool", "default": true, "group": "options", "ini_section": "ShowElementalBurstEnergy" },
+    { "key": "skill_cd_always_icon", "label": "始终显示元素爆发图标", "type": "bool", "default": false, "group": "options", "ini_section": "AlwaysShowElementalBurstIcon" }
+  ]
+}

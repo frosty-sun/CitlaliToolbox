@@ -1,0 +1,67 @@
+{
+  "schema": 1,
+  "id": "autopickup",
+  "name": "自动拾取",
+  "short_name": "自动拾取",
+  "description": "自动拾取掉落物、圣遗物与采集物，支持三组黑名单预设",
+  "author": "Citlali",
+  "icon": "sparkles",
+  "default_enabled": false,
+  "bind": { "kind": "island_shm" },
+  "groups": [
+    { "id": "autopickup", "title": "自动拾取" }
+  ],
+  "items": [
+    { "key": "autopickup_star1", "label": "1星掉落物", "type": "bool", "default": true, "group": "autopickup" },
+    { "key": "autopickup_star2", "label": "2星掉落物", "type": "bool", "default": true, "group": "autopickup" },
+    { "key": "autopickup_star3", "label": "3星掉落物", "type": "bool", "default": true, "group": "autopickup" },
+    { "key": "autopickup_star4", "label": "4星掉落物", "type": "bool", "default": true, "group": "autopickup" },
+    { "key": "autopickup_artifact", "label": "圣遗物", "type": "bool", "default": true, "group": "autopickup" },
+    { "key": "autopickup_collectible", "label": "采集物品", "type": "bool", "default": true, "group": "autopickup" },
+    {
+      "key": "autopickup_preset",
+      "label": "黑名单预设",
+      "type": "enum",
+      "default": "1",
+      "group": "autopickup",
+      "options": [
+        { "value": "1", "label": "预设 1" },
+        { "value": "2", "label": "预设 2" },
+        { "value": "3", "label": "预设 3" }
+      ]
+    },
+    {
+      "key": "autopickup_blacklist1",
+      "label": "黑名单预设 1",
+      "type": "text",
+      "default": "",
+      "group": "autopickup",
+      "wide": true,
+      "placeholder": "预设 1：要排除的物品名，用空格分隔",
+      "desc": "物品名用空格分隔，留空不拦截",
+      "visible_when": { "autopickup_preset": "1" }
+    },
+    {
+      "key": "autopickup_blacklist2",
+      "label": "黑名单预设 2",
+      "type": "text",
+      "default": "",
+      "group": "autopickup",
+      "wide": true,
+      "placeholder": "预设 2：要排除的物品名，用空格分隔",
+      "desc": "物品名用空格分隔，留空不拦截",
+      "visible_when": { "autopickup_preset": "2" }
+    },
+    {
+      "key": "autopickup_blacklist3",
+      "label": "黑名单预设 3",
+      "type": "text",
+      "default": "",
+      "group": "autopickup",
+      "wide": true,
+      "placeholder": "预设 3：要排除的物品名，用空格分隔",
+      "desc": "物品名用空格分隔，留空不拦截",
+      "visible_when": { "autopickup_preset": "3" }
+    }
+  ]
+}

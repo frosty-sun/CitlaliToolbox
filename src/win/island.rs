@@ -1,11 +1,23 @@
-//! CitlaliIsland（同级独立项目）的共享内存环境结构，字段布局与插件侧 `IslandEnvironment` 保持一致。
+//! CitlaliIsland 的共享内存控制块与配置文件下发。
+//!
+//! 共享内存只保留控制面（状态、UID、偏移表、配置修订号与配置文件路径），
+//! 业务配置以 JSON 文件形式写入磁盘，插件检测修订号变化后热加载。
+//! 布局与 `CitlaliIsland/src/contract/SharedConfig.h` 中的 `SharedHeader` 保持一致。
 
-use crate::config::LaunchSettings;
-use crate::win::system::{foreground_process_id, SharedMapping};
+use std::fs;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{fence, Ordering};
+
+use anyhow::{Context, Result};
+use serde_json::Value;
+
+use crate::win::system::SharedMapping;
 
 pub const ISLAND_SHM_NAME: &str = "4F3E8543-40F7-4808-82DC-21E48A6037A7";
 pub const ISLAND_SHM_SIZE: usize = 4096;
-pub const AUTOPICKUP_BLACKLIST_BYTES: usize = 512;
+pub const CONFIG_PATH_CHARS: usize = 260;
+pub const OFFSET_SLOTS: usize = 45;
 
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
@@ -16,196 +28,151 @@ pub struct IslandEnvironmentView {
     pub uid: u32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 #[repr(C)]
-pub struct FixedArray<T, const N: usize>(pub [T; N]);
+struct FixedU16<const N: usize>([u16; N]);
 
-impl<T: Copy + Default, const N: usize> Default for FixedArray<T, N> {
+impl<const N: usize> Default for FixedU16<N> {
     fn default() -> Self {
-        Self([T::default(); N])
+        Self([0u16; N])
     }
 }
 
-pub type FixedUtf8<const N: usize> = FixedArray<u8, N>;
-
-#[derive(Clone, Copy, Debug, Default)]
+/// 共享内存控制块。字段顺序必须与插件侧 `contract::SharedHeader` 一致。
+#[derive(Clone, Copy)]
 #[repr(C)]
-pub struct IslandEnvironment {
-    pub view: IslandEnvironmentView,
-    pub is_oversea: i32,
-    pub provide_offsets: i32,
-    pub enable_set_field_of_view: i32,
-    pub field_of_view: f32,
-    pub disable_player_perspective: i32,
-    pub disable_fog: i32,
-    pub enable_set_target_frame_rate: i32,
-    pub target_frame_rate: i32,
-    pub remove_open_team_progress: i32,
-    pub hide_quest_banner: i32,
-    pub disable_event_camera_move: i32,
-    pub disable_show_damage_text: i32,
-    pub using_touch_screen: i32,
-    pub redirect_combine_entry: i32,
-    pub resin_000106_allowed: i32,
-    pub resin_000201_allowed: i32,
-    pub resin_107009_allowed: i32,
-    pub resin_107012_allowed: i32,
-    pub resin_220007_allowed: i32,
-    pub display_paimon: i32,
-    pub debug_mode: i32,
-    pub hide_player_info: i32,
-    pub hide_grass: i32,
-    pub gamepad_hot_switch_enabled: i32,
-    pub enable_in_level_clock_page_speed_up: i32,
-    pub combine_hotkey: i32,
-    pub weak_map_check: i32,
-    pub disable_player_dive_mosaic: i32,
-    pub fast_skip_talk: i32,
-    pub redirect_catherine: i32,
-    pub legacy_paimon_menu: i32,
-    pub artifact_lock_hotkey: i32,
-
-    // 与插件侧 SharedConfig 的 OffsetTable（45 × DWORD，宿主默认留空）对齐。
-    pub offsets: FixedArray<u32, 45>,
-
-    pub enable_enhancements: i32,
-    pub autopickup_enabled: i32,
-    pub autopickup_star1: i32,
-    pub autopickup_star2: i32,
-    pub autopickup_star3: i32,
-    pub autopickup_star4: i32,
-    pub autopickup_artifact: i32,
-    pub autopickup_collectible: i32,
-    pub autopickup_preset: i32,
-    pub autopickup_blacklist1: FixedUtf8<AUTOPICKUP_BLACKLIST_BYTES>,
-    pub autopickup_blacklist2: FixedUtf8<AUTOPICKUP_BLACKLIST_BYTES>,
-    pub autopickup_blacklist3: FixedUtf8<AUTOPICKUP_BLACKLIST_BYTES>,
+struct SharedHeader {
+    bytes: u32,
+    state: u32,
+    last_error: u32,
+    uid: u32,
+    is_oversea: i32,
+    provide_offsets: i32,
+    config_revision: u32,
+    reserved: u32,
+    config_path: FixedU16<CONFIG_PATH_CHARS>,
+    offsets: [u32; OFFSET_SLOTS],
 }
 
-const _: () = assert!(std::mem::size_of::<IslandEnvironment>() == 1896);
-
-fn write_fixed_utf8(dest: &mut [u8], value: &str) {
-    if dest.is_empty() {
-        return;
-    }
-    let bytes = value.as_bytes();
-    let mut end = bytes.len().min(dest.len() - 1);
-    while end > 0 && !value.is_char_boundary(end) {
-        end -= 1;
-    }
-    let unchanged = dest[..end] == bytes[..end] && dest[end..].iter().all(|byte| *byte == 0);
-    if unchanged {
-        return;
-    }
-    dest.fill(0);
-    dest[..end].copy_from_slice(&bytes[..end]);
-}
-
-impl IslandEnvironment {
-    pub fn init(settings: &LaunchSettings, is_oversea: bool) -> Self {
-        let mut env = Self {
-            is_oversea: is_oversea as i32,
+impl Default for SharedHeader {
+    fn default() -> Self {
+        Self {
+            bytes: std::mem::size_of::<Self>() as u32,
+            state: 0,
+            last_error: 0,
+            uid: 0,
+            is_oversea: 0,
             provide_offsets: 0,
-            using_touch_screen: settings.using_touch_screen as i32,
-            ..Default::default()
-        };
-        env.update(settings, 0);
-        env
-    }
-
-    pub fn update(&mut self, settings: &LaunchSettings, game_process_id: u32) {
-        self.provide_offsets = 0;
-        self.enable_set_field_of_view = settings.fov_enabled as i32;
-        self.field_of_view = settings.target_fov;
-        self.disable_player_perspective = settings.disable_player_perspective as i32;
-        self.disable_player_dive_mosaic = settings.disable_player_dive_mosaic as i32;
-        self.disable_fog = settings.disable_fog as i32;
-
-        let frame_rate_enabled = settings.fps_enabled;
-        let background_enabled = settings.background_fps_enabled;
-        let mut foreground_pid = 0u32;
-        if frame_rate_enabled && background_enabled && game_process_id > 0 {
-            foreground_pid = foreground_process_id();
+            config_revision: 0,
+            reserved: 0,
+            config_path: FixedU16::default(),
+            offsets: [0; OFFSET_SLOTS],
         }
-
-        let target_fps = if frame_rate_enabled
-            && background_enabled
-            && (1..=2000).contains(&settings.background_fps)
-            && game_process_id > 0
-            && foreground_pid != 0
-            && foreground_pid != game_process_id
-        {
-            settings.background_fps
-        } else {
-            settings.target_fps
-        };
-
-        self.enable_set_target_frame_rate = frame_rate_enabled as i32;
-        self.target_frame_rate = target_fps;
-        self.remove_open_team_progress = settings.remove_open_team_progress as i32;
-        self.hide_quest_banner = settings.hide_quest_banner as i32;
-        self.disable_event_camera_move = settings.disable_event_camera_move as i32;
-        self.disable_show_damage_text = settings.disable_show_damage_text as i32;
-        self.redirect_combine_entry = settings.redirect_combine_entry as i32;
-        self.gamepad_hot_switch_enabled = settings.gamepad_hot_switch_enabled as i32;
-        self.enable_in_level_clock_page_speed_up = settings.enable_in_level_clock_page_speed_up as i32;
-        self.combine_hotkey = settings.combine_menu_hotkey;
-        self.weak_map_check = settings.weak_map_check as i32;
-        self.display_paimon = settings.display_paimon as i32;
-        self.debug_mode = settings.debug_mode as i32;
-        self.hide_player_info = settings.hide_player_info as i32;
-        self.hide_grass = settings.hide_grass as i32;
-        self.fast_skip_talk = settings.fast_skip_talk as i32;
-        self.redirect_catherine = settings.redirect_catherine as i32;
-        self.legacy_paimon_menu = settings.legacy_paimon_menu as i32;
-        self.artifact_lock_hotkey = settings.artifact_lock_hotkey;
-
-        self.resin_000106_allowed = settings.resin_original as i32;
-        self.resin_000201_allowed = settings.resin_primogem as i32;
-        self.resin_107009_allowed = settings.resin_fragile as i32;
-        self.resin_107012_allowed = settings.resin_transient as i32;
-        self.resin_220007_allowed = settings.resin_condensed as i32;
-
-        self.enable_enhancements = settings.island_enabled as i32;
-        self.autopickup_enabled = settings.autopickup_enabled as i32;
-        self.autopickup_star1 = settings.autopickup_star1 as i32;
-        self.autopickup_star2 = settings.autopickup_star2 as i32;
-        self.autopickup_star3 = settings.autopickup_star3 as i32;
-        self.autopickup_star4 = settings.autopickup_star4 as i32;
-        self.autopickup_artifact = settings.autopickup_artifact as i32;
-        self.autopickup_collectible = settings.autopickup_collectible as i32;
-        self.autopickup_preset = settings.autopickup_preset.clamp(1, 3);
-        write_fixed_utf8(&mut self.autopickup_blacklist1.0, &settings.autopickup_blacklist1);
-        write_fixed_utf8(&mut self.autopickup_blacklist2.0, &settings.autopickup_blacklist2);
-        write_fixed_utf8(&mut self.autopickup_blacklist3.0, &settings.autopickup_blacklist3);
     }
 }
 
-/// 持有共享内存并让监听线程可以在其上轮询。
+const _: () = assert!(
+    std::mem::size_of::<SharedHeader>() == 8 * 4 + CONFIG_PATH_CHARS * 2 + OFFSET_SLOTS * 4
+);
+
+fn write_config_path(dest: &mut FixedU16<CONFIG_PATH_CHARS>, path: &Path) {
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .take(CONFIG_PATH_CHARS - 1)
+        .collect();
+    dest.0.fill(0);
+    dest.0[..wide.len()].copy_from_slice(&wide);
+}
+
+/// 持有共享内存控制块，并在配置变化时把键值写入 JSON 文件并递增修订号。
 pub struct IslandShared {
     mapping: SharedMapping,
+    config_path: PathBuf,
+    written: Option<String>,
 }
 
 unsafe impl Send for IslandShared {}
 
 impl IslandShared {
-    pub fn create(env: IslandEnvironment) -> anyhow::Result<Self> {
+    /// 创建共享内存控制块，并写入首份配置与初始修订号。
+    pub fn create(config_path: &Path, initial_values: &Value) -> Result<Self> {
         let mapping = SharedMapping::create(ISLAND_SHM_NAME, ISLAND_SHM_SIZE)?;
-        let shared = Self { mapping };
+        let mut shared = Self {
+            mapping,
+            config_path: config_path.to_path_buf(),
+            written: None,
+        };
         unsafe {
-            *(shared.mapping.as_mut_ptr::<IslandEnvironment>()) = env;
+            let header = &mut *shared.mapping.as_mut_ptr::<SharedHeader>();
+            *header = SharedHeader::default();
+            write_config_path(&mut header.config_path, config_path);
         }
+        shared.sync(initial_values)?;
         Ok(shared)
     }
 
-    pub fn update(&self, settings: &LaunchSettings, game_process_id: u32) {
-        unsafe {
-            let env = &mut *self.mapping.as_mut_ptr::<IslandEnvironment>();
-            env.update(settings, game_process_id);
+    /// 同步配置值：内容无变化时不重复写盘；写入后更新修订号通知插件重新加载。
+    pub fn sync(&mut self, values: &Value) -> Result<()> {
+        let text = serde_json::to_string_pretty(&serde_json::json!({ "values": values }))?;
+        if self.written.as_deref() == Some(text.as_str()) {
+            return Ok(());
         }
+        if let Some(parent) = self.config_path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("创建插件配置目录失败: {}", parent.display()))?;
+        }
+        let tmp = self.config_path.with_extension("json.tmp");
+        fs::write(&tmp, &text)
+            .with_context(|| format!("写入插件配置失败: {}", tmp.display()))?;
+        if self.config_path.exists() {
+            let _ = fs::remove_file(&self.config_path);
+        }
+        fs::rename(&tmp, &self.config_path)
+            .with_context(|| format!("替换插件配置失败: {}", self.config_path.display()))?;
+        fence(Ordering::Release);
+        unsafe {
+            let header = &mut *self.mapping.as_mut_ptr::<SharedHeader>();
+            header.config_revision = header.config_revision.wrapping_add(1).max(1);
+        }
+        self.written = Some(text);
+        Ok(())
     }
 
     pub fn view(&self) -> IslandEnvironmentView {
-        unsafe { (*self.mapping.as_mut_ptr::<IslandEnvironment>()).view }
+        unsafe {
+            let header = &*self.mapping.as_mut_ptr::<SharedHeader>();
+            IslandEnvironmentView {
+                size: header.bytes,
+                state: header.state,
+                last_error: header.last_error,
+                uid: header.uid,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_header_layout_matches_plugin() {
+        // 与 C++ SharedHeader 的 static_assert 保持一致
+        assert_eq!(std::mem::size_of::<SharedHeader>(), 732);
+    }
+
+    #[test]
+    fn writes_config_path_into_header() {
+        let mut header = SharedHeader::default();
+        write_config_path(&mut header.config_path, Path::new("C:\\data\\island-config.json"));
+        let end = header
+            .config_path
+            .0
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap();
+        let text = String::from_utf16(&header.config_path.0[..end]).unwrap();
+        assert_eq!(text, "C:\\data\\island-config.json");
     }
 }

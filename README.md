@@ -25,6 +25,16 @@
 - **游戏增强**：
   - 目标帧率、后台帧率、开队进度条、任务横幅等。
   - 合成台快捷键与圣遗物锁定快捷键（在圣遗物详情界面快速锁定 / 解锁）。
+### 插件系统
+
+内置插件的界面与配置由插件清单声明，工具箱只做通用渲染与下发：
+
+- 清单位于 `assets/plugins/*.json`（`island`、`autopickup`、`displaycd`），声明插件的名称、作者、分组和配置项（`bool` / `number` / `text` / `enum` / `hotkey`，支持 `min` / `max` / `step` / `visible_when`）。
+- 新增设置项只需修改清单与插件实现，无需改动工具箱 UI 或共享内存结构体。
+- 启用状态与配置值按 `plugins.<id>.enabled / values` 保存在本地配置中，旧版 `launch` 中的插件字段会在首次启动时自动迁移。
+- 游戏增强类插件（`island` / `autopickup`）的配置写入 `island-config.json`，共享内存只保留控制块与配置修订号，插件按修订号热加载；第三方 INI 插件（`displaycd`）由清单里的段映射生成 `config.ini`。
+- 「插件与增强」页面会检查 [CitlaliIsland Releases](https://github.com/yhc0501/CitlaliIsland/releases) 并展示插件版本更新，可一键下载最新 DLL 到数据目录，下次启动游戏时优先使用（版本与当前游戏不兼容时仍回退内置版本）。
+
 ### 祈愿记录
 
 - **米游社账号**：程序内扫码登录或手动粘贴 Cookie，支持多账号和角色切换。
@@ -92,6 +102,8 @@
 | 默认数据目录 | 若 `文档\CitlaliToolbox` 存在则使用它，否则 `%LOCALAPPDATA%\CitlaliToolbox`（可在设置中修改） |
 | 祈愿数据库 | `{数据目录}\Userdata.db` |
 | 注入组件与插件 | `{数据目录}\Repository\Snap.ContentDelivery\` |
+| 游戏增强配置（JSON） | `{数据目录}\Repository\Snap.ContentDelivery\island-config.json` |
+| 已更新的插件 DLL | `{数据目录}\plugins\island\` |
 | 游戏配置备份 | `{数据目录}\ServerCache\config_cn.ini` / `config_oversea.ini` |
 | 区服切换缓存 | `{数据目录}\ServerCache\Oversea\` / `Chinese\` / `Chunks\` |
 | 技能 CD 插件日志 | `{数据目录}\Repository\Snap.ContentDelivery\DisplayCD\DisplayCD.log` |

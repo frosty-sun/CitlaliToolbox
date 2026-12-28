@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -5,8 +7,9 @@ use gpui_kit::component::{h_flex, v_flex, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::config::{AppConfig, LaunchSettings};
+use crate::config::AppConfig;
 use crate::hoyolab;
+use crate::plugins;
 use crate::win::game::{self, GameInfo};
 
 use super::theme::{gradient, Palette};
@@ -17,33 +20,28 @@ mod advanced;
 mod island;
 mod options;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum HotkeyTarget {
-    Combine,
-    ArtifactLock,
-}
-
-impl HotkeyTarget {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Combine => "合成台快捷键",
-            Self::ArtifactLock => "圣遗物锁定快捷键",
-        }
-    }
-
-    fn id(self) -> &'static str {
-        match self {
-            Self::Combine => "combine",
-            Self::ArtifactLock => "artifact-lock",
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum LaunchTab {
     Options,
     Advanced,
     Island,
+}
+
+#[derive(Clone)]
+pub(super) enum PluginUpdateState {
+    Idle,
+    Checking,
+    UpToDate { latest: String },
+    Available(crate::plugins::update::ReleaseInfo),
+    Downloading { version: String },
+    Installed { version: String },
+    Failed(String),
+}
+
+impl Default for PluginUpdateState {
+    fn default() -> Self {
+        Self::Idle
+    }
 }
 
 pub(super) struct LaunchState {
@@ -54,11 +52,11 @@ pub(super) struct LaunchState {
     pub(super) launching: bool,
     pub(super) bgi_path_input: Entity<InputState>,
     pub(super) bgi_path_sync: Option<String>,
-    pub(super) autopickup_input1: Entity<InputState>,
-    pub(super) autopickup_input2: Entity<InputState>,
-    pub(super) autopickup_input3: Entity<InputState>,
+    /// 插件文本配置项输入框，键为 `plugins::input_key(plugin_id, item_key)`
+    pub(super) plugin_inputs: HashMap<String, Entity<InputState>>,
     pub(super) hotkey_focus: FocusHandle,
-    pub(super) recording_hotkey: Option<HotkeyTarget>,
+    /// 正在录制的快捷键：(插件 ID, 配置项 key)
+    pub(super) recording_plugin_key: Option<(String, String)>,
     subscriptions: Vec<Subscription>,
 }
 
@@ -69,21 +67,29 @@ impl LaunchState {
                 .placeholder("BetterGI 程序路径（留空则通过 bettergi:// 启动）")
                 .default_value(config.launch.bettergi_path.clone())
         });
-        let autopickup_input1: Entity<InputState> = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("黑名单预设 1：要排除的物品名，用空格分隔")
-                .default_value(config.launch.autopickup_blacklist1.clone())
-        });
-        let autopickup_input2: Entity<InputState> = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("黑名单预设 2：要排除的物品名，用空格分隔")
-                .default_value(config.launch.autopickup_blacklist2.clone())
-        });
-        let autopickup_input3: Entity<InputState> = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("黑名单预设 3：要排除的物品名，用空格分隔")
-                .default_value(config.launch.autopickup_blacklist3.clone())
-        });
+
+        // 按插件清单为所有文本类型配置项创建输入框
+        let mut plugin_inputs: HashMap<String, Entity<InputState>> = HashMap::new();
+        for manifest in plugins::registry().manifests() {
+            for item in &manifest.items {
+                if item.kind != plugins::ItemKind::Text {
+                    continue;
+                }
+                let current = plugins::str_of(&config.plugins, &manifest.id, &item.key);
+                let placeholder = if item.placeholder.is_empty() {
+                    item.label.clone()
+                } else {
+                    item.placeholder.clone()
+                };
+                let entity: Entity<InputState> = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder(placeholder)
+                        .default_value(current)
+                });
+                plugin_inputs.insert(plugins::input_key(&manifest.id, &item.key), entity);
+            }
+        }
+
         let hotkey_focus = cx.focus_handle();
 
         Self {
@@ -94,11 +100,9 @@ impl LaunchState {
             launching: false,
             bgi_path_input,
             bgi_path_sync: None,
-            autopickup_input1,
-            autopickup_input2,
-            autopickup_input3,
+            plugin_inputs,
             hotkey_focus,
-            recording_hotkey: None,
+            recording_plugin_key: None,
             subscriptions: Vec::new(),
         }
     }
@@ -141,36 +145,43 @@ impl AppView {
         );
         self.launch.subscriptions.push(bgi_subscription);
 
-        let autopickup_inputs = [
-            (
-                self.launch.autopickup_input1.clone(),
-                (|s: &mut LaunchSettings| &mut s.autopickup_blacklist1)
-                    as fn(&mut LaunchSettings) -> &mut String,
-            ),
-            (
-                self.launch.autopickup_input2.clone(),
-                (|s: &mut LaunchSettings| &mut s.autopickup_blacklist2)
-                    as fn(&mut LaunchSettings) -> &mut String,
-            ),
-            (
-                self.launch.autopickup_input3.clone(),
-                (|s: &mut LaunchSettings| &mut s.autopickup_blacklist3)
-                    as fn(&mut LaunchSettings) -> &mut String,
-            ),
-        ];
-        for (input, setter) in autopickup_inputs {
+        // 插件文本配置项：输入时更新内存配置，失焦 / 回车时保存
+        let mut text_fields: Vec<(String, String)> = Vec::new();
+        for manifest in plugins::registry().manifests() {
+            for item in &manifest.items {
+                if item.kind == plugins::ItemKind::Text {
+                    text_fields.push((manifest.id.clone(), item.key.clone()));
+                }
+            }
+        }
+        for (plugin_id, key) in text_fields {
+            let Some(input) = self
+                .launch
+                .plugin_inputs
+                .get(&plugins::input_key(&plugin_id, &key))
+                .cloned()
+            else {
+                continue;
+            };
+            let id_change = plugin_id.clone();
+            let key_change = key.clone();
+            let id_blur = plugin_id;
+            let key_blur = key;
             let subscription = cx.subscribe_in(
                 &input,
                 window,
                 move |this: &mut Self, input, event: &InputEvent, _window, cx| match event {
                     InputEvent::Change => {
                         let text = input.read(cx).value().to_string();
-                        *setter(&mut this.config.launch) = text;
+                        this.config
+                            .set_plugin_value(&id_change, &key_change, serde_json::Value::String(text));
                     }
                     InputEvent::Blur | InputEvent::PressEnter { .. } => {
                         let text = input.read(cx).value().to_string();
-                        *setter(&mut this.config.launch) = text;
+                        this.config
+                            .set_plugin_value(&id_blur, &key_blur, serde_json::Value::String(text));
                         this.save_config();
+                        cx.notify();
                     }
                     _ => {}
                 },
@@ -182,8 +193,9 @@ impl AppView {
             &self.launch.hotkey_focus,
             window,
             |this: &mut Self, _window, cx| {
-                if let Some(target) = this.launch.recording_hotkey.take() {
-                    this.notice = format!("已取消{}设置", target.label());
+                if let Some((plugin_id, key)) = this.launch.recording_plugin_key.take() {
+                    let label = plugins::item_label_text(&plugin_id, &key);
+                    this.notice = format!("已取消{label}设置");
                     cx.notify();
                 }
             },
@@ -316,20 +328,16 @@ impl AppView {
         } else {
             Vec::new()
         };
+        let enabled_names = plugins::enabled_short_names(&self.config.plugins);
         self.save_config();
+        let config_for_launch = self.config.clone();
 
         let with_account = account.is_some();
         self.launch.launching = true;
         self.notice = if with_account {
             "正在启动游戏并登录米游社账号…".to_owned()
-        } else if settings.island_enabled
-            && (settings.autopickup_enabled || settings.skill_cd_enabled)
-        {
-            "正在启动游戏并启用增强功能与插件…".to_owned()
-        } else if settings.island_enabled {
-            "正在启动游戏并启用增强功能…".to_owned()
-        } else if settings.autopickup_enabled || settings.skill_cd_enabled {
-            "正在启动游戏并启用插件…".to_owned()
+        } else if !enabled_names.is_empty() {
+            format!("正在启动游戏并启用{}…", enabled_names.join(" + "))
         } else {
             "正在启动游戏…".to_owned()
         };
@@ -343,7 +351,7 @@ impl AppView {
                     };
                     game::launch_game(
                         &data_dir,
-                        &settings,
+                        &config_for_launch,
                         &info.exe_path,
                         advanced_enabled,
                         &advanced_program,
@@ -470,7 +478,7 @@ impl AppView {
                 IconName::Rocket,
             ))
             .child(tab(
-                "游戏增强",
+                "插件与增强",
                 LaunchTab::Island,
                 self.launch.tab == LaunchTab::Island,
                 "launch-tab-island",
@@ -496,7 +504,7 @@ impl AppView {
             .child(page_header(
                 "启动中心",
                 "启动游戏",
-                "配置启动参数、高级启动与游戏增强",
+                "配置启动参数、高级启动与插件增强",
                 p,
                 Some(
                     h_flex()
@@ -556,27 +564,19 @@ impl AppView {
         } else {
             p.faint
         };
-        let auto_pickup = self.config.launch.autopickup_enabled;
-        let skill_cd = self.config.launch.skill_cd_enabled;
-        let plugin_enabled = auto_pickup || skill_cd;
-        let island_text = if !self.config.launch.island_enabled {
-            match (auto_pickup, skill_cd) {
-                (true, true) => "自动拾取与技能CD已开启".to_owned(),
-                (true, false) => "自动拾取已开启".to_owned(),
-                (false, true) => "技能CD显示已开启".to_owned(),
-                (false, false) => "游戏增强未启用".to_owned(),
-            }
+        let enabled_names = plugins::enabled_short_names(&self.config.plugins);
+        let plugin_enabled = !enabled_names.is_empty();
+        let joined = enabled_names.join(" + ");
+        let island_enabled = self.config.plugin_enabled("island");
+        let island_text = if !plugin_enabled {
+            "增强功能未启用".to_owned()
+        } else if !island_enabled && !status.running {
+            format!("{joined}已开启")
         } else if !status.running {
             "等待启动".to_owned()
         } else {
             match status.island_state {
-                2 => {
-                    if plugin_enabled {
-                        "增强功能与插件已生效".to_owned()
-                    } else {
-                        "增强功能已生效".to_owned()
-                    }
-                }
+                2 => format!("{joined}已生效"),
                 1 => "增强功能启动失败".to_owned(),
                 3 => "增强功能已停止".to_owned(),
                 _ => "增强功能正在初始化".to_owned(),
@@ -694,10 +694,7 @@ impl AppView {
                                     .items_center()
                                     .gap(px(5.))
                                     .child(div().size(px(5.)).rounded(px(999.)).bg(
-                                        if self.config.launch.island_enabled
-                                            || auto_pickup
-                                            || skill_cd
-                                        {
+                                        if plugin_enabled {
                                             p.accent_bright
                                         } else {
                                             p.faint
@@ -744,18 +741,10 @@ impl AppView {
                             .gap(px(10.))
                             .child(
                                 Button::new("launch-game")
-                                    .label(if self.config.launch.island_enabled && plugin_enabled {
-                                        "启动游戏（增强 + 插件）"
-                                    } else if self.config.launch.island_enabled {
-                                        "启动游戏（开启增强）"
-                                    } else if auto_pickup && skill_cd {
-                                        "启动游戏（自动拾取 + 技能CD）"
-                                    } else if auto_pickup {
-                                        "启动游戏（自动拾取）"
-                                    } else if skill_cd {
-                                        "启动游戏（技能CD）"
+                                    .label(if plugin_enabled {
+                                        format!("启动游戏（{joined}）")
                                     } else {
-                                        "启动游戏"
+                                        "启动游戏".to_owned()
                                     })
                                     .icon(IconName::Play)
                                     .primary()
@@ -786,25 +775,17 @@ impl AppView {
                             ),
                     )
                     .child(h_flex().items_center().gap(px(8.)).child(chip(
-                        if self.config.launch.island_enabled && plugin_enabled {
-                            "增强 + 插件"
-                        } else if self.config.launch.island_enabled {
-                            "增强模式"
-                        } else if auto_pickup && skill_cd {
-                            "自动拾取 + 技能CD"
-                        } else if auto_pickup {
-                            "自动拾取模式"
-                        } else if skill_cd {
-                            "技能CD模式"
+                        if plugin_enabled {
+                            joined.clone()
                         } else {
-                            "普通模式"
+                            "普通模式".to_owned()
                         },
-                        if self.config.launch.island_enabled || plugin_enabled {
+                        if plugin_enabled {
                             p.accent_soft
                         } else {
                             p.chip_bg
                         },
-                        if self.config.launch.island_enabled || plugin_enabled {
+                        if plugin_enabled {
                             p.accent_bright
                         } else {
                             p.muted

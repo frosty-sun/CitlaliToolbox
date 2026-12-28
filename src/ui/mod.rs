@@ -27,7 +27,7 @@ use self::account::AccountState;
 use self::daily_note::DailyNoteState;
 use self::gacha::GachaState;
 use self::home::HomeState;
-use self::launch::LaunchState;
+use self::launch::{LaunchState, PluginUpdateState};
 use self::settings::update::UpdateState;
 use self::sign::SignState;
 use self::theme::{gradient, palette, ui_font, Palette};
@@ -56,6 +56,10 @@ pub struct AppView {
     sign: SignState,
     update: UpdateState,
     update_prompt: bool,
+    /// 插件版本更新检查状态
+    plugin_update: PluginUpdateState,
+    /// 当前生效的内置插件版本（含已下载更新的版本）
+    plugin_installed: String,
 }
 
 impl AppView {
@@ -85,6 +89,8 @@ impl AppView {
         };
         let cached_home = crate::home::load_cached(&config.resolved_data_dir());
 
+        let plugin_installed =
+            crate::plugins::update::installed_island_version(&config.resolved_data_dir());
         let mut this = Self {
             config,
             page: Page::Home,
@@ -102,6 +108,8 @@ impl AppView {
             sign: SignState::default(),
             update: UpdateState::default(),
             update_prompt: false,
+            plugin_update: PluginUpdateState::default(),
+            plugin_installed,
         };
 
         this.bind_launch_inputs(window, cx);
@@ -119,6 +127,7 @@ impl AppView {
         this.load_home_content(cx);
         this.auto_sign_in(cx);
         this.check_update(true, cx);
+        this.check_plugin_update(true, cx);
 
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
@@ -147,7 +156,7 @@ impl AppView {
     }
 
     fn save_config(&mut self) {
-        game::set_live_settings(&self.config.launch);
+        game::set_live_settings(&self.config);
         if let Err(error) = self.config.save() {
             self.notice = format!("保存配置失败: {error}");
         }
