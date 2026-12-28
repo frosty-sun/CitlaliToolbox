@@ -113,7 +113,7 @@ jobs:
 
           ## 下载
 
-          - `CitlaliToolbox-$env:VERSION-Setup.exe`
+          - ``CitlaliToolbox-$env:VERSION-Setup.exe``
           - SHA-256: $env:SHA256
           "@
           Set-Content -LiteralPath 'RELEASE_NOTES.md' -Value $notes -Encoding utf8
