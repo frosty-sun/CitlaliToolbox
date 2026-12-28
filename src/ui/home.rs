@@ -1,4 +1,6 @@
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_flex, v_flex};
@@ -11,6 +13,7 @@ use crate::win::game;
 use crate::win::game_install;
 use crate::win::game_update::{self, GameUpdateCheck, ProgressSnapshot};
 use crate::win::system;
+use crate::win::video::VideoHandle;
 
 use super::theme::{gradient, Palette};
 use super::widgets::*;
@@ -39,13 +42,31 @@ impl HomeNewsTab {
     }
 }
 
-#[derive(Default)]
+const HOME_SLIDE_INTERVAL: Duration = Duration::from_secs(8);
+const HOME_SLIDE_FADE_MS: u64 = 500;
+
 pub(super) struct HomeState {
     pub(super) data: Option<HomeData>,
+    /// 已解码的每张轮播封面，避免切换页面或重启后重新解码造成黑屏闪烁
+    pub(super) covers: Vec<Option<Arc<RenderImage>>>,
     pub(super) loading: bool,
     pub(super) error: String,
     pub(super) banner_index: usize,
     pub(super) news_tab: HomeNewsTab,
+    pub(super) slide_index: usize,
+    pub(super) slide_playing: bool,
+    pub(super) slide_changed_at: Option<Instant>,
+    pub(super) transition_from: Option<usize>,
+    pub(super) transition_started: Option<Instant>,
+    pub(super) transition_serial: u64,
+    pub(super) window_visible: bool,
+    pub(super) window_active: bool,
+    pub(super) video: Option<VideoHandle>,
+    pub(super) video_slide: Option<usize>,
+    pub(super) video_frame: Option<Arc<RenderImage>>,
+    pub(super) video_seen_version: u64,
+    pub(super) video_generation: u64,
+    pub(super) video_failed_path: Option<String>,
     /// 最近一次游戏更新检查结果
     pub(super) game_update: Option<GameUpdateCheck>,
     pub(super) game_update_checking: bool,
@@ -55,6 +76,66 @@ pub(super) struct HomeState {
     /// 安装游戏状态与进度
     pub(super) install_action: bool,
     pub(super) install_progress: ProgressSnapshot,
+}
+
+impl Default for HomeState {
+    fn default() -> Self {
+        Self {
+            data: None,
+            covers: Vec::new(),
+            loading: false,
+            error: String::new(),
+            banner_index: 0,
+            news_tab: HomeNewsTab::default(),
+            slide_index: 0,
+            slide_playing: true,
+            slide_changed_at: None,
+            transition_from: None,
+            transition_started: None,
+            transition_serial: 0,
+            window_visible: true,
+            window_active: true,
+            video: None,
+            video_slide: None,
+            video_frame: None,
+            video_seen_version: 0,
+            video_generation: 0,
+            video_failed_path: None,
+            game_update: None,
+            game_update_checking: false,
+            game_update_action: false,
+            game_update_progress: ProgressSnapshot::default(),
+            install_action: false,
+            install_progress: ProgressSnapshot::default(),
+        }
+    }
+}
+
+impl HomeState {
+    fn background_count(&self) -> usize {
+        self.data
+            .as_ref()
+            .map(|data| data.backgrounds.len())
+            .unwrap_or(0)
+    }
+
+    fn effective_playing(&self) -> bool {
+        self.slide_playing && self.window_visible && self.window_active
+    }
+
+    pub(super) fn apply_video_playing(&self) {
+        if let Some(video) = &self.video {
+            video.set_playing(self.effective_playing());
+        }
+    }
+
+    fn stop_video(&mut self) {
+        self.video = None;
+        self.video_slide = None;
+        self.video_frame = None;
+        self.video_seen_version = 0;
+        self.video_generation = self.video_generation.wrapping_add(1);
+    }
 }
 
 struct HeroInfo {
@@ -111,8 +192,12 @@ fn hero_info(metadata: &Metadata) -> HeroInfo {
 impl AppView {
     pub(super) fn enter_home(&mut self, cx: &mut Context<Self>) {
         self.page = Page::Home;
+        self.home.window_visible = true;
+        self.home.slide_changed_at = Some(Instant::now());
         if self.home.data.is_none() && !self.home.loading {
             self.load_home_content(cx);
+        } else {
+            self.start_home_video(cx);
         }
     }
 
@@ -121,26 +206,117 @@ impl AppView {
             return;
         }
         let data_dir = self.data_dir();
+        let fetch_dir = data_dir.clone();
         self.home.loading = true;
         self.home.error.clear();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(async move { crate::home::fetch(&data_dir) })
+                .background_spawn(async move { crate::home::fetch(&fetch_dir) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.home.loading = false;
                 match result {
                     Ok(data) => {
                         let banner_count = data.banners.len();
+                        let background_count = data.backgrounds.len();
+                        let covers: Vec<Option<Arc<RenderImage>>> = data
+                            .backgrounds
+                            .iter()
+                            .map(|background| {
+                                if background.cover_image.is_empty() {
+                                    None
+                                } else {
+                                    crate::home::load_background_image(Path::new(
+                                        &background.cover_image,
+                                    ))
+                                }
+                            })
+                            .collect();
+                        let missing_video_urls: Vec<String> = data
+                            .backgrounds
+                            .iter()
+                            .filter(|background| {
+                                !background.video_url.is_empty()
+                                    && (background.video_file.is_empty()
+                                        || !Path::new(&background.video_file).is_file())
+                            })
+                            .map(|background| background.video_url.clone())
+                            .collect();
                         this.home.data = Some(data);
+                        this.home.covers = covers;
+                        if background_count == 0 {
+                            this.home.slide_index = 0;
+                            this.home.transition_from = None;
+                            this.home.transition_started = None;
+                        } else if this.home.slide_index >= background_count {
+                            this.home.slide_index = 0;
+                            this.home.transition_from = None;
+                            this.home.transition_started = None;
+                        }
                         if banner_count == 0 {
                             this.home.banner_index = 0;
                         } else if this.home.banner_index >= banner_count {
                             this.home.banner_index = 0;
                         }
+                        this.home.video_failed_path = None;
+                        this.home.slide_changed_at = Some(Instant::now());
                         this.home.error.clear();
+                        if this.page == Page::Home {
+                            this.start_home_video(cx);
+                        }
+                        if !missing_video_urls.is_empty() {
+                            let video_dir = crate::home::cache_dir(&data_dir);
+                            let save_dir = data_dir.clone();
+                            cx.spawn(async move |this, cx| {
+                                let updates = cx
+                                    .background_spawn(async move {
+                                        let mut updates = Vec::new();
+                                        for url in missing_video_urls {
+                                            if let Ok(path) =
+                                                crate::home::download_image(&url, &video_dir)
+                                            {
+                                                updates.push((
+                                                    url,
+                                                    path.to_string_lossy().into_owned(),
+                                                ));
+                                            }
+                                        }
+                                        updates
+                                    })
+                                    .await;
+                                if updates.is_empty() {
+                                    return;
+                                }
+                                let _ = this.update(cx, |this, cx| {
+                                    let mut changed = false;
+                                    if let Some(data) = this.home.data.as_mut() {
+                                        for (url, path) in updates {
+                                            if let Some(background) = data
+                                                .backgrounds
+                                                .iter_mut()
+                                                .find(|background| background.video_url == url)
+                                            {
+                                                background.video_file = path;
+                                                changed = true;
+                                            }
+                                        }
+                                        if changed {
+                                            let _ = crate::home::save_cached(&save_dir, data);
+                                        }
+                                    }
+                                    if changed {
+                                        this.home.video_failed_path = None;
+                                        if this.page == Page::Home {
+                                            this.start_home_video(cx);
+                                        }
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                        }
                     }
                     Err(error) => {
                         this.home.error = format!("{error}");
@@ -150,6 +326,183 @@ impl AppView {
             });
         })
         .detach();
+    }
+
+    /// 切换到指定轮播页，并按需延迟启动该页的视频解码。
+    pub(super) fn set_home_slide(
+        &mut self,
+        index: usize,
+        animate: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let count = self.home.background_count();
+        if count == 0 {
+            return;
+        }
+        let index = index % count;
+        let old = self.home.slide_index.min(count - 1);
+        if old != index {
+            if animate && !cx.reduce_motion() {
+                self.home.transition_from = Some(old);
+                self.home.transition_started = Some(Instant::now());
+            } else {
+                self.home.transition_from = None;
+                self.home.transition_started = None;
+            }
+            self.home.transition_serial = self.home.transition_serial.wrapping_add(1);
+            self.home.slide_index = index;
+        }
+        self.home.slide_changed_at = Some(Instant::now());
+        self.start_home_video(cx);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_home_slide_playing(&mut self, cx: &mut Context<Self>) {
+        self.home.slide_playing = !self.home.slide_playing;
+        self.home.slide_changed_at = Some(Instant::now());
+        self.home.apply_video_playing();
+        if self.home.slide_playing && self.home.video.is_none() {
+            self.start_home_video(cx);
+        }
+        cx.notify();
+    }
+
+    /// 每次轮询推进主页轮播计时，并在窗口隐藏/离开主页时暂停视频。
+    pub(super) fn tick_home_carousel(&mut self, cx: &mut Context<Self>) {
+        if self.page != Page::Home {
+            if self.home.video.is_some() || self.home.video_slide.is_some() {
+                self.home.stop_video();
+                cx.notify();
+            }
+            return;
+        }
+        let count = self.home.background_count();
+        if count == 0 {
+            return;
+        }
+        if self.home.slide_index >= count {
+            self.home.slide_index = 0;
+        }
+        let mut changed = false;
+        if let Some(started) = self.home.transition_started {
+            if started.elapsed() >= Duration::from_millis(HOME_SLIDE_FADE_MS + 120) {
+                self.home.transition_from = None;
+                self.home.transition_started = None;
+                changed = true;
+            }
+        }
+        self.home.apply_video_playing();
+        if self.home.effective_playing() {
+            let started = *self
+                .home
+                .slide_changed_at
+                .get_or_insert_with(Instant::now);
+            if started.elapsed() >= HOME_SLIDE_INTERVAL {
+                let next = (self.home.slide_index + 1) % count;
+                self.set_home_slide(next, true, cx);
+                return;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// 为当前轮播页启动（或重建）视频解码线程，并启动逐帧刷新任务。
+    pub(super) fn start_home_video(&mut self, cx: &mut Context<Self>) {
+        self.home.stop_video();
+        if self.page != Page::Home {
+            return;
+        }
+        let Some(data) = self.home.data.as_ref() else {
+            return;
+        };
+        let index = self.home.slide_index;
+        let Some(background) = data.backgrounds.get(index) else {
+            return;
+        };
+        let path = background.video_file.clone();
+        if path.is_empty() || !Path::new(&path).is_file() {
+            return;
+        }
+        if self.home.video_failed_path.as_deref() == Some(path.as_str()) {
+            return;
+        }
+        let Some(video) = VideoHandle::spawn(Path::new(&path), self.home.effective_playing())
+        else {
+            self.home.video_failed_path = Some(path);
+            return;
+        };
+        self.home.video = Some(video);
+        self.home.video_slide = Some(index);
+        let generation = self.home.video_generation;
+        cx.spawn(async move |this, cx| {
+            let mut interval_ms = 16u64;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(interval_ms))
+                    .await;
+                let next = this.update(cx, |this, cx| {
+                    if this.home.video_generation != generation {
+                        return None;
+                    }
+                    let Some(video) = &this.home.video else {
+                        return None;
+                    };
+                    if video.is_failed() {
+                        let failed_path = this
+                            .home
+                            .data
+                            .as_ref()
+                            .and_then(|data| data.backgrounds.get(this.home.slide_index))
+                            .map(|background| background.video_file.clone())
+                            .unwrap_or_default();
+                        this.home.video = None;
+                        this.home.video_slide = None;
+                        this.home.video_frame = None;
+                        if !failed_path.is_empty() {
+                            this.home.video_failed_path = Some(failed_path);
+                        }
+                        cx.notify();
+                        return None;
+                    }
+                    let (version, frame) = video.latest();
+                    let mut changed = false;
+                    if version != this.home.video_seen_version {
+                        this.home.video_seen_version = version;
+                        if let Some(frame) = frame {
+                            this.home.video_frame = Some(frame);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                    Some(if this.home.effective_playing() { 16 } else { 80 })
+                });
+                match next {
+                    Ok(Some(next_interval)) => interval_ms = next_interval,
+                    _ => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 主窗口从托盘恢复显示后调用。
+    pub(super) fn show_home_window(&mut self, cx: &mut Context<Self>) {
+        if !self.home.window_visible {
+            self.home.window_visible = true;
+            self.home.slide_changed_at = Some(Instant::now());
+            self.home.apply_video_playing();
+            if self.page == Page::Home
+                && self.home.slide_playing
+                && self.home.video.is_none()
+            {
+                self.start_home_video(cx);
+            }
+            cx.notify();
+        }
     }
 
     /// 检查官方正式版与预下载版本；`manual` 为真时会通过状态栏反馈检查结果。
@@ -383,77 +736,300 @@ impl AppView {
         self.notice = "未找到游戏截图文件夹，请确认游戏路径设置正确".to_owned();
     }
 
-    pub(super) fn home_background_path(&self) -> Option<PathBuf> {
+    fn home_slide_source(&self, index: usize) -> Option<ImageSource> {
         let data = self.home.data.as_ref()?;
-        if data.background_image.is_empty() {
-            return None;
+        let background = data.backgrounds.get(index)?;
+        if self.home.video_slide == Some(index) {
+            if let Some(frame) = self.home.video_frame.as_ref() {
+                return Some(ImageSource::Render(frame.clone()));
+            }
         }
-        let path = PathBuf::from(&data.background_image);
-        path.is_file().then_some(path)
+        if let Some(Some(image)) = self.home.covers.get(index) {
+            return Some(ImageSource::Render(image.clone()));
+        }
+        if !background.cover_image.is_empty() && Path::new(&background.cover_image).is_file() {
+            return Some(ImageSource::from(PathBuf::from(&background.cover_image)));
+        }
+        None
+    }
+
+    /// 主页整窗背景：四张背景轮播 + 切换淡入 + 中性暗色遮罩。
+    pub(super) fn render_home_background(&self) -> AnyElement {
+        let mut layer = div()
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .size_full()
+            .overflow_hidden();
+        let count = self.home.background_count();
+        if count == 0 {
+            return layer.into_any_element();
+        }
+        let current = self.home.slide_index.min(count - 1);
+        let old = self
+            .home
+            .transition_from
+            .filter(|index| *index < count && *index != current);
+        if let Some(old_index) = old {
+            if let Some(source) = self.home_slide_source(old_index) {
+                layer = layer.child(home_slide_layer(source));
+            }
+        }
+        if let Some(source) = self.home_slide_source(current) {
+            if old.is_some() {
+                let serial = self.home.transition_serial;
+                let animation = Animation::new(Duration::from_millis(HOME_SLIDE_FADE_MS))
+                    .with_easing(|t| 1.0 - (1.0 - t) * (1.0 - t));
+                layer = layer.child(
+                    div()
+                        .absolute()
+                        .top(px(0.))
+                        .left(px(0.))
+                        .size_full()
+                        .child(
+                            img(source)
+                                .absolute()
+                                .top(px(0.))
+                                .left(px(0.))
+                                .size_full()
+                                .object_fit(ObjectFit::Cover),
+                        )
+                        .with_animation(("home-slide-fade", serial), animation, |el, t| {
+                            el.opacity(t)
+                        }),
+                );
+            } else {
+                layer = layer.child(home_slide_layer(source));
+            }
+        }
+        layer
+            .child(
+                div()
+                    .absolute()
+                    .top(px(0.))
+                    .left(px(0.))
+                    .bottom(px(0.))
+                    .w(px(680.))
+                    .bg(gradient(
+                        90.,
+                        rgba(0x0B1322E6),
+                        rgba(0x0B132200),
+                    )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(0.))
+                    .right(px(0.))
+                    .bottom(px(0.))
+                    .h(px(320.))
+                    .bg(gradient(
+                        180.,
+                        rgba(0x05080F00),
+                        rgba(0x05080F99),
+                    )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(0.))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .h(px(110.))
+                    .bg(gradient(
+                        180.,
+                        rgba(0x05080F59),
+                        rgba(0x05080F00),
+                    )),
+            )
+            .into_any_element()
     }
 
     pub(super) fn render_home(&self, view: &Entity<AppView>, p: Palette) -> AnyElement {
         let hero = hero_info(&self.metadata);
         let mut root = v_flex().relative().size_full().overflow_hidden();
-        let has_background = self
+        let count = self.home.background_count();
+        let current_background_link = self
             .home
             .data
             .as_ref()
-            .map(|data| !data.background_image.is_empty() && Path::new(&data.background_image).is_file())
-            .unwrap_or(false);
-        if !has_background {
+            .and_then(|data| data.backgrounds.get(self.home.slide_index))
+            .map(|background| background.link.clone())
+            .filter(|link| !link.is_empty());
+        let hot_link = current_background_link.or_else(|| {
+            self.home
+                .data
+                .as_ref()
+                .and_then(|data| data.banners.first())
+                .map(|banner| banner.link.clone())
+                .filter(|link| !link.is_empty())
+        });
+
+        // 顶部居中轮播圆点
+        if count > 1 {
+            let current = self.home.slide_index.min(count - 1);
+            let mut dots = h_flex().items_center().gap(px(10.));
+            for index in 0..count {
+                let active = index == current;
+                let view_dot = view.clone();
+                dots = dots.child(
+                    h_flex()
+                        .id(("home-slide-dot", index))
+                        .size(px(18.))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(999.))
+                        .when(active, |el| el.bg(rgba(0xFFFFFF24)))
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| {
+                            view_dot.update(cx, |this, cx| {
+                                this.set_home_slide(index, true, cx);
+                            });
+                        })
+                        .child(
+                            div()
+                                .rounded(px(999.))
+                                .size(px(if active { 8. } else { 6. }))
+                                .bg(if active {
+                                    rgb(0xFFFFFF)
+                                } else {
+                                    rgba(0xFFFFFF73)
+                                }),
+                        ),
+                );
+            }
             root = root.child(
-                v_flex()
+                h_flex()
+                    .id("home-slide-dots")
                     .absolute()
-                    .top(px(28.))
-                    .left(px(28.))
-                    .gap(px(4.))
+                    .top(px(6.))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .justify_center()
                     .child(
                         h_flex()
                             .items_center()
-                            .gap(px(10.))
-                            .child(
-                                div()
-                                    .text_size(px(30.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(0xFFFFFF))
-                                    .child("原神"),
-                            )
-                            .child(
-                                div()
-                                    .px(px(7.))
-                                    .py(px(2.))
-                                    .rounded(px(6.))
-                                    .bg(rgba(0xFFFFFF1F))
-                                    .text_size(px(10.))
-                                    .text_color(rgba(0xFFFFFFB8))
-                                    .child("茜特拉莉工具箱"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .pt(px(12.))
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgba(0xFFFFFFB8))
-                            .child(format!("VERSION {}", hero.version)),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(42.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(0xFFFFFF))
-                            .child(hero.title.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(17.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(0xFFE3AE))
-                            .child(hero.subtitle.clone()),
+                            .px(px(14.))
+                            .py(px(7.))
+                            .rounded(px(999.))
+                            .bg(rgba(0x05080F59))
+                            .child(dots),
                     ),
             );
         }
+
+        let mut hero_actions = h_flex().pt(px(14.)).items_center().gap(px(10.));
+        if let Some(link) = hot_link {
+            let view_hot = view.clone();
+            hero_actions = hero_actions.child(
+                h_flex()
+                    .id("home-version-hot")
+                    .px(px(16.))
+                    .py(px(8.))
+                    .rounded(px(999.))
+                    .bg(rgba(0x00000073))
+                    .border_1()
+                    .border_color(rgba(0xFFFFFF33))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgba(0x00000099)))
+                    .on_click(move |_, _, cx| {
+                        let link = link.clone();
+                        view_hot.update(cx, |this, cx| {
+                            this.open_external_link(&link);
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .child("版本热点"),
+                    ),
+            );
+        }
+        let view_pause = view.clone();
+        let playing = self.home.slide_playing;
+        let pause_glyph: AnyElement = if playing {
+            h_flex()
+                .gap(px(4.))
+                .child(div().w(px(4.)).h(px(14.)).rounded(px(1.)).bg(rgb(0xFFFFFF)))
+                .child(div().w(px(4.)).h(px(14.)).rounded(px(1.)).bg(rgb(0xFFFFFF)))
+                .into_any_element()
+        } else {
+            icon(IconName::Play, 14., rgb(0xFFFFFF)).into_any_element()
+        };
+        hero_actions = hero_actions.child(
+            h_flex()
+                .id("home-slide-toggle")
+                .size(px(36.))
+                .items_center()
+                .justify_center()
+                .rounded(px(999.))
+                .bg(rgba(0x00000073))
+                .border_1()
+                .border_color(rgba(0xFFFFFF33))
+                .cursor_pointer()
+                .hover(|style| style.bg(rgba(0x00000099)))
+                .on_click(move |_, _, cx| {
+                    view_pause.update(cx, |this, cx| {
+                        this.toggle_home_slide_playing(cx);
+                    });
+                })
+                .child(pause_glyph),
+        );
+
+        let hero_block = v_flex()
+            .w_full()
+            .gap(px(4.))
+            .child(
+                h_flex().w_full().child(
+                    h_flex()
+                        .items_center()
+                        .px(px(16.))
+                        .py(px(8.))
+                        .rounded(px(999.))
+                        .bg(rgba(0x0B1322A6))
+                        .border_1()
+                        .border_color(rgba(0xFFFFFF33))
+                        .shadow(vec![BoxShadow::new(
+                            px(0.),
+                            px(4.),
+                            rgba(0x00000040).into(),
+                        )
+                        .blur_radius(px(12.))])
+                        .child(
+                            div()
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xFFFFFF))
+                                .child("茜特拉莉工具箱"),
+                        ),
+                ),
+            )
+            .child(
+                div()
+                    .pt(px(12.))
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgba(0xFFFFFFCC))
+                    .child(format!("VERSION {}", hero.version)),
+            )
+            .child(
+                div()
+                    .text_size(px(44.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(0xFFFFFF))
+                    .child(hero.title.clone()),
+            )
+            .child(
+                div()
+                    .text_size(px(17.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0xFFE3AE))
+                    .child(hero.subtitle.clone()),
+            )
+            .child(hero_actions);
 
         let mut left = v_flex()
             .id("home-left-scroll")
@@ -463,9 +1039,11 @@ impl AppView {
             .bottom(px(0.))
             .w(px(416.))
             .p(px(26.))
+            .pt(px(20.))
             .gap(px(12.))
-            .justify_end()
-            .overflow_y_scroll();
+            .overflow_y_scroll()
+            .child(hero_block)
+            .child(div().flex_1().min_h(px(10.)));
         if let Some(card) = self.render_home_game_update_card(view) {
             left = left.child(card);
         }
@@ -481,11 +1059,11 @@ impl AppView {
             .gap(px(4.))
             .p(px(6.))
             .rounded(px(999.))
-            .bg(rgba(0x0D1628B8))
+            .bg(rgba(0x0B132280))
             .border_1()
-            .border_color(rgba(0xFFFFFF2E))
+            .border_color(rgba(0xFFFFFF1F))
             .shadow(vec![
-                BoxShadow::new(px(0.), px(8.), rgba(0x00000066).into()).blur_radius(px(20.))
+                BoxShadow::new(px(0.), px(8.), rgba(0x0000004D).into()).blur_radius(px(18.))
             ]);
         {
             let view_check = view.clone();
@@ -559,32 +1137,31 @@ impl AppView {
         } else if running {
             "游戏运行中"
         } else {
-            "点击启动游戏"
+            "开始游戏"
         };
         let launch_button = h_flex()
             .id("home-launch")
             .items_center()
             .justify_center()
             .gap(px(10.))
-            .px(px(34.))
+            .min_w(px(208.))
+            .px(px(40.))
             .py(px(16.))
             .rounded(px(999.))
-            .bg(gradient(135., rgb(0x2D7FD4), rgb(0x45A4EF)))
-            .border_1()
-            .border_color(rgba(0xFFFFFF4D))
+            .bg(rgb(0xF2C94C))
             .shadow(vec![
-                BoxShadow::new(px(0.), px(10.), rgba(0x00000080).into()).blur_radius(px(24.))
+                BoxShadow::new(px(0.), px(10.), rgba(0x00000059).into()).blur_radius(px(24.))
             ])
             .when(!launching && !running, |el| {
                 el.cursor_pointer()
-                    .hover(|style| style.opacity(0.92))
+                    .hover(|style| style.bg(rgb(0xFFD966)))
             })
-            .child(icon(IconName::Play, 18., rgb(0xFFFFFF)))
+            .child(icon(IconName::Play, 18., rgb(0x17130A)))
             .child(
                 div()
                     .text_size(px(16.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(0xFFFFFF))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(0x17130A))
                     .child(launch_label),
             )
             .on_click(move |_, _, cx| {
@@ -612,9 +1189,9 @@ impl AppView {
                     .px(px(14.))
                     .py(px(7.))
                     .rounded(px(999.))
-                    .bg(rgba(0x0D1628CC))
+                    .bg(rgba(0x0B1322CC))
                     .border_1()
-                    .border_color(rgba(0xFFFFFF40))
+                    .border_color(rgba(0xFFFFFF33))
                     .cursor_pointer()
                     .hover(|style| style.bg(rgba(0xFFFFFF22)))
                     .on_click(move |_, _, cx| {
@@ -668,10 +1245,10 @@ impl AppView {
 
         let mut card = v_flex()
             .w_full()
-            .rounded(px(16.))
-            .bg(rgba(0x0D1628D9))
+            .rounded(px(10.))
+            .bg(rgba(0x0B132299))
             .border_1()
-            .border_color(rgba(0xFFFFFF2E))
+            .border_color(rgba(0xFFFFFF1F))
             .p(px(14.))
             .gap(px(10.))
             .shadow(vec![
@@ -976,7 +1553,7 @@ impl AppView {
         let mut image_area = div()
             .relative()
             .w_full()
-            .h(px(140.))
+            .h(px(124.))
             .overflow_hidden()
             .bg(gradient(135., rgb(0x203A5E), rgb(0x2D507E)));
         if let Some(banner) = banner {
@@ -1018,7 +1595,7 @@ impl AppView {
                         .id("home-banner-prev")
                         .absolute()
                         .left(px(8.))
-                        .top(px(54.))
+                        .top(px(47.))
                         .size(px(30.))
                         .items_center()
                         .justify_center()
@@ -1044,7 +1621,7 @@ impl AppView {
                         .id("home-banner-next")
                         .absolute()
                         .right(px(8.))
-                        .top(px(54.))
+                        .top(px(47.))
                         .size(px(30.))
                         .items_center()
                         .justify_center()
@@ -1173,7 +1750,7 @@ impl AppView {
                     ),
             );
         } else {
-            for (index, post) in posts.into_iter().take(5).enumerate() {
+            for (index, post) in posts.into_iter().take(2).enumerate() {
                 let link = post.link.clone();
                 let view_post = view.clone();
                 posts_el = posts_el.child(
@@ -1216,10 +1793,10 @@ impl AppView {
 
         let mut card_el = v_flex()
             .w_full()
-            .rounded(px(16.))
-            .bg(rgba(0x0D1628D9))
+            .rounded(px(10.))
+            .bg(rgba(0x0B132299))
             .border_1()
-            .border_color(rgba(0xFFFFFF2E))
+            .border_color(rgba(0xFFFFFF1F))
             .overflow_hidden()
             .shadow(vec![
                 BoxShadow::new(px(0.), px(12.), rgba(0x00000080).into()).blur_radius(px(28.))
@@ -1298,6 +1875,23 @@ fn home_update_pill(
     } else {
         el.opacity(0.45).into_any_element()
     }
+}
+
+fn home_slide_layer(source: ImageSource) -> AnyElement {
+    div()
+        .absolute()
+        .top(px(0.))
+        .left(px(0.))
+        .size_full()
+        .child(
+            img(source)
+                .absolute()
+                .top(px(0.))
+                .left(px(0.))
+                .size_full()
+                .object_fit(ObjectFit::Cover),
+        )
+        .into_any_element()
 }
 
 fn home_rail_button(

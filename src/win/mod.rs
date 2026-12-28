@@ -6,4 +6,5 @@ pub mod game_install;
 pub mod game_update;
 pub mod island;
 pub mod system;
+pub mod video;
 pub mod webview;

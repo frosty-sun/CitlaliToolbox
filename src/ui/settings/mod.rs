@@ -1,13 +1,15 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{h_flex, v_flex, Theme, ThemeMode};
+use gpui_kit::component::{h_flex, v_flex, Disableable as _, Theme, ThemeMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::paths;
 use crate::win::system;
 
-use super::theme::{gradient, Palette};
+use super::theme::{
+    gradient, resolve_theme_color, with_alpha, Palette, ThemeColor, THEME_COLOR_PRESETS,
+};
 use super::widgets::*;
 use super::AppView;
 
@@ -47,6 +49,96 @@ impl AppView {
         self.notice = format!("数据目录已恢复默认: {}", data_dir.display());
     }
 
+    fn select_custom_background(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_spawn(async {
+                    rfd::FileDialog::new()
+                        .set_title("选择页面背景图")
+                        .add_filter("图片文件", &["jpg", "jpeg", "png", "webp", "gif", "bmp"])
+                        .pick_file()
+                })
+                .await;
+            let Some(source) = picked else {
+                return;
+            };
+            let imported = cx
+                .background_spawn(async move { crate::background::import(&source) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match imported {
+                    Ok(path) => {
+                        let configured = path.to_string_lossy().into_owned();
+                        match crate::background::load(&configured) {
+                            Some(image) => {
+                                this.config.custom_background_image = configured;
+                                this.custom_background = Some(image);
+                                this.save_config();
+                                this.notice = "已应用自定义页面背景".to_owned();
+                            }
+                            None => {
+                                this.notice = "背景图加载失败，请尝试其他图片".to_owned();
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        this.notice = format!("设置背景图失败: {error:#}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn clear_custom_background(&mut self) {
+        self.config.custom_background_image.clear();
+        self.custom_background = None;
+        self.save_config();
+        crate::background::remove_cached();
+        self.notice = "已清除自定义页面背景".to_owned();
+    }
+
+    pub(super) fn step_custom_background_overlay(&mut self, delta: i32) {
+        let current = self
+            .config
+            .custom_background_overlay
+            .min(crate::background::MAX_OVERLAY) as i32;
+        let next = (current + delta).clamp(0, crate::background::MAX_OVERLAY as i32) as u8;
+        if next != self.config.custom_background_overlay {
+            self.config.custom_background_overlay = next;
+            self.save_config();
+        }
+    }
+
+    pub(super) fn set_theme_color(&mut self, color: Option<ThemeColor>, cx: &mut Context<Self>) {
+        self.config.theme_color = color.map(|value| value.to_hex()).unwrap_or_default();
+        self.save_config();
+        super::theme::sync_component_theme(cx, self.config.theme != "light", &self.config.theme_color);
+        self.notice = match color {
+            Some(value) => format!("主题色已设置为 {}", value.to_hex()),
+            None => "已恢复默认主题色".to_owned(),
+        };
+    }
+
+    fn pick_custom_theme_color(&mut self, cx: &mut Context<Self>) {
+        let dark = self.config.theme != "light";
+        let initial = resolve_theme_color(&self.config.theme_color, dark).to_rgb_u32();
+        let hwnd = self.window_hwnd;
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_spawn(async move { crate::win::dialog::pick_color(initial, hwnd) })
+                .await;
+            if let Some(rgb) = picked {
+                let _ = this.update(cx, |this, cx| {
+                    this.set_theme_color(Some(ThemeColor::from_rgb_u32(rgb)), cx);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dark = self.config.theme != "light";
         self.config.theme = if dark {
@@ -64,6 +156,7 @@ impl AppView {
             Some(window),
             cx,
         );
+        super::theme::sync_component_theme(cx, !dark, &self.config.theme_color);
         cx.notify();
     }
 
@@ -81,7 +174,68 @@ impl AppView {
         let view_pick = view.clone();
         let view_reset = view.clone();
         let view_restart = view.clone();
+        let view_bg_pick = view.clone();
+        let view_bg_clear = view.clone();
+        let view_bg_overlay_dec = view.clone();
+        let view_bg_overlay_inc = view.clone();
+        let view_color_pick = view.clone();
+        let view_color_reset = view.clone();
         let dir_for_open = data_dir.clone();
+        let has_custom_background = self.custom_background.is_some();
+        let custom_overlay = self
+            .config
+            .custom_background_overlay
+            .min(crate::background::MAX_OVERLAY);
+        let current_theme_color = resolve_theme_color(&self.config.theme_color, dark);
+        let has_custom_theme_color = ThemeColor::parse_hex(&self.config.theme_color).is_some();
+        let theme_swatches: Vec<(ThemeColor, Entity<AppView>)> = THEME_COLOR_PRESETS
+            .iter()
+            .filter_map(|hex| ThemeColor::parse_hex(hex).map(|color| (color, view.clone())))
+            .collect();
+        let mut theme_swatches_row = h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(8.))
+            .flex_wrap()
+            .child(
+                div()
+                    .mr(px(4.))
+                    .text_size(px(12.))
+                    .text_color(p.muted)
+                    .child("预设主题色"),
+            );
+        for (index, (color, view_color)) in theme_swatches.into_iter().enumerate() {
+            let selected = current_theme_color == color;
+            theme_swatches_row = theme_swatches_row.child(
+                h_flex()
+                    .id(("theme-color-swatch", index))
+                    .size(px(30.))
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(999.))
+                    .border_2()
+                    .border_color(if selected {
+                        p.text
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        view_color.update(cx, |this, cx| {
+                            this.set_theme_color(Some(color), cx);
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        div()
+                            .size(px(20.))
+                            .rounded(px(999.))
+                            .bg(rgb(color.to_rgb_u32()))
+                            .border_1()
+                            .border_color(with_alpha(p.text, 0.18)),
+                    ),
+            );
+        }
 
         v_flex()
             .id("settings-scroll")
@@ -139,6 +293,80 @@ impl AppView {
                                             .gap(px(10.))
                                             .flex_1()
                                             .min_w(px(0.))
+                                            .child(icon_tile(
+                                                IconName::Palette,
+                                                p.accent_soft,
+                                                p.accent_bright,
+                                                32.,
+                                            ))
+                                            .child(
+                                                v_flex()
+                                                    .gap(px(2.))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(14.))
+                                                            .text_color(p.text)
+                                                            .child("主题色"),
+                                                    )
+                                                    .child(muted_text(
+                                                        "由深到浅生成按钮、卡片与背景配色",
+                                                        p,
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .size(px(22.))
+                                                    .rounded(px(999.))
+                                                    .bg(rgb(current_theme_color.to_rgb_u32()))
+                                                    .border_1()
+                                                    .border_color(p.border_strong),
+                                            )
+                                            .child(chip(
+                                                current_theme_color.to_hex(),
+                                                p.chip_bg,
+                                                p.accent2,
+                                            ))
+                                            .child(
+                                                Button::new("settings-theme-color-pick")
+                                                    .label("自定义颜色")
+                                                    .icon(IconName::Palette)
+                                                    .outline()
+                                                    .on_click(move |_, _, cx| {
+                                                        view_color_pick.update(cx, |this, cx| {
+                                                            this.pick_custom_theme_color(cx);
+                                                        });
+                                                    }),
+                                            )
+                                            .when(has_custom_theme_color, |el| {
+                                                el.child(
+                                                    Button::new("settings-theme-color-reset")
+                                                        .label("恢复默认")
+                                                        .ghost()
+                                                        .on_click(move |_, _, cx| {
+                                                            view_color_reset.update(cx, |this, cx| {
+                                                                this.set_theme_color(None, cx);
+                                                                cx.notify();
+                                                            });
+                                                        }),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(theme_swatches_row)
+                            .child(
+                                setting_row(p)
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(10.))
+                                            .flex_1()
+                                            .min_w(px(0.))
                                             .child(icon_tile(IconName::Languages, p.accent_soft, p.accent_bright, 32.))
                                             .child(
                                                 v_flex()
@@ -149,6 +377,212 @@ impl AppView {
                                     )
                                     .child(chip("简体中文", p.chip_bg, p.muted)),
                             ),
+                    )
+                    .child(
+                        card(p)
+                            .child(title("页面背景", p))
+                            .child(
+                                if let Some(image) = self.custom_background.as_ref() {
+                                    div()
+                                        .relative()
+                                        .w_full()
+                                        .h(px(168.))
+                                        .rounded(px(14.))
+                                        .overflow_hidden()
+                                        .border_1()
+                                        .border_color(p.border)
+                                        .bg(p.input_bg)
+                                        .child(
+                                            img(ImageSource::Render(image.clone()))
+                                                .absolute()
+                                                .top(px(0.))
+                                                .left(px(0.))
+                                                .size_full()
+                                                .object_fit(ObjectFit::Cover),
+                                        )
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .top(px(0.))
+                                                .left(px(0.))
+                                                .size_full()
+                                                .bg(with_alpha(
+                                                    p.bg,
+                                                    custom_overlay as f32 / 100.0,
+                                                )),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .absolute()
+                                                .left(px(12.))
+                                                .bottom(px(12.))
+                                                .px(px(10.))
+                                                .py(px(5.))
+                                                .rounded(px(999.))
+                                                .bg(rgba(0x05080FB3))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(0xFFFFFF))
+                                                        .child("当前背景预览"),
+                                                ),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    h_flex()
+                                        .w_full()
+                                        .h(px(120.))
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(12.))
+                                        .rounded(px(14.))
+                                        .bg(p.card_alt)
+                                        .border_1()
+                                        .border_color(p.border)
+                                        .child(icon_tile(
+                                            IconName::Frame,
+                                            p.accent_soft,
+                                            p.accent_bright,
+                                            38.,
+                                        ))
+                                        .child(
+                                            v_flex()
+                                                .gap(px(3.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(p.text)
+                                                        .child("尚未设置自定义背景"),
+                                                )
+                                                .child(muted_text(
+                                                    "选择一张图片，作为主页之外所有页面的背景",
+                                                    p,
+                                                )),
+                                        )
+                                        .into_any_element()
+                                },
+                            )
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .gap(px(8.))
+                                    .flex_wrap()
+                                    .child(
+                                        (if has_custom_background {
+                                            Button::new("settings-pick-background")
+                                                .label("更换图片")
+                                                .icon(IconName::Frame)
+                                                .outline()
+                                        } else {
+                                            Button::new("settings-pick-background")
+                                                .label("选择图片")
+                                                .icon(IconName::Frame)
+                                                .primary()
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            view_bg_pick.update(cx, |this, cx| {
+                                                this.select_custom_background(cx);
+                                            });
+                                        }),
+                                    )
+                                    .when(has_custom_background, |el| {
+                                        el.child(
+                                            Button::new("settings-clear-background")
+                                                .label("清除背景")
+                                                .icon(IconName::Delete)
+                                                .ghost()
+                                                .on_click(move |_, _, cx| {
+                                                    view_bg_clear.update(cx, |this, cx| {
+                                                        this.clear_custom_background();
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                setting_row(p)
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(10.))
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .child(icon_tile(
+                                                IconName::Palette,
+                                                p.accent_soft,
+                                                p.accent_bright,
+                                                32.,
+                                            ))
+                                            .child(
+                                                v_flex()
+                                                    .gap(px(2.))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(14.))
+                                                            .text_color(p.text)
+                                                            .child("背景遮罩"),
+                                                    )
+                                                    .child(muted_text(
+                                                        "遮罩越强，背景图越淡，页面内容越清晰",
+                                                        p,
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                Button::new("settings-bg-overlay-dec")
+                                                    .label("−")
+                                                    .compact()
+                                                    .outline()
+                                                    .disabled(!has_custom_background)
+                                                    .on_click(move |_, _, cx| {
+                                                        view_bg_overlay_dec.update(cx, |this, cx| {
+                                                            this.step_custom_background_overlay(
+                                                                -crate::background::OVERLAY_STEP,
+                                                            );
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(72.))
+                                                    .py(px(4.))
+                                                    .rounded(px(8.))
+                                                    .bg(p.chip_bg)
+                                                    .text_center()
+                                                    .text_size(px(13.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.accent2)
+                                                    .child(format!("{custom_overlay}%")),
+                                            )
+                                            .child(
+                                                Button::new("settings-bg-overlay-inc")
+                                                    .label("+")
+                                                    .compact()
+                                                    .outline()
+                                                    .disabled(!has_custom_background)
+                                                    .on_click(move |_, _, cx| {
+                                                        view_bg_overlay_inc.update(cx, |this, cx| {
+                                                            this.step_custom_background_overlay(
+                                                                crate::background::OVERLAY_STEP,
+                                                            );
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                            ),
+                                    ),
+                            )
+                            .child(muted_text(
+                                "支持 JPG、PNG、WebP、GIF、BMP；图片会复制到本地缓存，仅作用于主页以外的页面，主页轮播背景不受影响。",
+                                p,
+                            )),
                     )
                     .child(
                         card(p)

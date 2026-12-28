@@ -553,10 +553,10 @@ impl AppView {
             .w_full()
             .gap(px(8.))
             .p(px(14.))
-            .rounded(px(14.))
-            .bg(rgba(0x0D1628CC))
+            .rounded(px(10.))
+            .bg(rgba(0x0B132299))
             .border_1()
-            .border_color(rgba(0xFFFFFF33))
+            .border_color(rgba(0xFFFFFF1F))
             .child(
                 h_flex()
                     .w_full()

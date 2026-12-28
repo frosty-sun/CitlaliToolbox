@@ -357,15 +357,24 @@ impl AppView {
 
     pub(super) fn render_status_bar(&self, p: Palette) -> Div {
         let has_notice = !self.notice.is_empty();
+        let transparent_background = self.custom_background.is_some();
         h_flex()
             .w_full()
             .px(px(22.))
             .py(px(9.))
             .gap(px(8.))
             .items_center()
-            .bg(p.sidebar)
+            .bg(if transparent_background {
+                with_alpha(p.sidebar, 0.72)
+            } else {
+                p.sidebar
+            })
             .border_t_1()
-            .border_color(p.border)
+            .border_color(if transparent_background {
+                with_alpha(p.border, 0.55)
+            } else {
+                p.border
+            })
             .child(div().size(px(6.)).rounded(px(999.)).bg(if has_notice {
                 p.accent2
             } else {

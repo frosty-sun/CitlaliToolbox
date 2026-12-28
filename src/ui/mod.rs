@@ -12,9 +12,9 @@ mod theme;
 mod widgets;
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use gpui_kit::assets::IconName;
 use gpui_kit::component::{h_flex, v_flex, Theme, ThemeMode, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -31,8 +31,7 @@ use self::home::HomeState;
 use self::launch::{LaunchState, PluginUpdateState};
 use self::settings::update::UpdateState;
 use self::sign::SignState;
-use self::theme::{gradient, palette, ui_font, Palette};
-use self::widgets::icon_tile;
+use self::theme::{gradient, palette, sync_component_theme, ui_font, with_alpha, Palette};
 
 mod tray;
 
@@ -56,6 +55,8 @@ pub struct AppView {
     gacha: GachaState,
     daily_note: DailyNoteState,
     home: HomeState,
+    /// 非主页页面自定义背景图（已解码），主页仍使用官方轮播背景
+    custom_background: Option<Arc<RenderImage>>,
     sign: SignState,
     update: UpdateState,
     update_prompt: bool,
@@ -81,6 +82,7 @@ impl AppView {
             None,
             cx,
         );
+        sync_component_theme(cx, dark, &config.theme_color);
 
         let launch = LaunchState::new(&config, window, cx);
         let account = AccountState::new(window, cx);
@@ -95,9 +97,27 @@ impl AppView {
             }
         };
         let cached_home = crate::home::load_cached(&config.resolved_data_dir());
+        let cached_covers: Vec<Option<std::sync::Arc<RenderImage>>> = cached_home
+            .as_ref()
+            .map(|data| {
+                data.backgrounds
+                    .iter()
+                    .map(|background| {
+                        if background.cover_image.is_empty() {
+                            None
+                        } else {
+                            crate::home::load_background_image(std::path::Path::new(
+                                &background.cover_image,
+                            ))
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let plugin_installed =
             crate::plugins::update::installed_island_version(&config.resolved_data_dir());
+        let custom_background = crate::background::load(&config.custom_background_image);
         let mut this = Self {
             config,
             page: Page::Home,
@@ -110,8 +130,11 @@ impl AppView {
             daily_note: DailyNoteState::default(),
             home: HomeState {
                 data: cached_home,
+                covers: cached_covers,
+                window_active: window.is_window_active(),
                 ..Default::default()
             },
+            custom_background,
             sign: SignState::default(),
             update: UpdateState::default(),
             update_prompt: false,
@@ -124,6 +147,19 @@ impl AppView {
 
         this.bind_launch_inputs(window, cx);
         this.setup_tray_and_close(window, cx);
+        cx.observe_window_activation(window, |this, window, cx| {
+            this.home.window_active = window.is_window_active();
+            if this.home.window_active {
+                if this.home.slide_playing {
+                    this.home.slide_changed_at = Some(Instant::now());
+                }
+            } else {
+                this.home.slide_changed_at = None;
+            }
+            this.home.apply_video_playing();
+            cx.notify();
+        })
+        .detach();
 
         if this.notice.is_empty() {
             if !this.elevated {
@@ -139,6 +175,7 @@ impl AppView {
         }
         this.reload_gacha();
         this.launch.game_status = game::status();
+        this.start_home_video(cx);
         this.load_home_content(cx);
         this.auto_sign_in(cx);
         this.check_update(true, cx);
@@ -151,6 +188,7 @@ impl AppView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.handle_tray_events(cx);
+                this.tick_home_carousel(cx);
                 let mut changed = this.launch.sync_game_status();
                 if this.sync_game_update_progress() {
                     changed = true;
@@ -176,6 +214,11 @@ impl AppView {
                 .unwrap_or(false);
             if minimize {
                 hide_window(window);
+                let _ = weak.update(cx, |this, _cx| {
+                    this.home.window_visible = false;
+                    this.home.slide_changed_at = None;
+                    this.home.apply_video_playing();
+                });
                 false
             } else {
                 true
@@ -201,20 +244,35 @@ impl AppView {
             match event {
                 tray::TrayEvent::Show => {
                     show_hwnd(hwnd);
+                    self.show_home_window(cx);
                 }
                 tray::TrayEvent::Settings => {
                     show_hwnd(hwnd);
+                    self.show_home_window(cx);
                     self.page = Page::Settings;
                     cx.notify();
                 }
                 tray::TrayEvent::Launch => {
                     show_hwnd(hwnd);
+                    self.show_home_window(cx);
                     self.do_launch(cx);
                     cx.notify();
                 }
                 tray::TrayEvent::Quit => {
                     self.quitting = true;
-                    cx.quit();
+                    // 同步移除托盘图标并结束托盘线程，不依赖托盘线程后续处理消息。
+                    self.tray = None;
+                    // 直接在主线程投递 WM_QUIT，不依赖 GPUI 前景任务调度。
+                    unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::PostQuitMessage(0);
+                    }
+                    // 兜底：若 GPUI 退出/析构流程被阻塞，超时后强制结束进程并关闭窗口。
+                    let _ = std::thread::Builder::new()
+                        .name("citlali-quit-watchdog".to_owned())
+                        .spawn(|| {
+                            std::thread::sleep(Duration::from_secs(2));
+                            std::process::exit(0);
+                        });
                     return;
                 }
             }
@@ -226,7 +284,38 @@ impl AppView {
     }
 
     fn palette(&self) -> Palette {
-        palette(self.config.theme != "light")
+        palette(self.config.theme != "light", &self.config.theme_color)
+    }
+
+    /// 非主页页面的自定义背景图：铺满窗口并叠加随主题色与深浅模式变化的半透明遮罩。
+    fn render_custom_page_background(&self, image: Arc<RenderImage>, p: Palette) -> AnyElement {
+        let overlay = self.config.custom_background_overlay.min(crate::background::MAX_OVERLAY)
+            as f32
+            / 100.0;
+        let veil = p.bg;
+        div()
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .size_full()
+            .overflow_hidden()
+            .child(
+                img(ImageSource::Render(image))
+                    .absolute()
+                    .top(px(0.))
+                    .left(px(0.))
+                    .size_full()
+                    .object_fit(ObjectFit::Cover),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(0.))
+                    .left(px(0.))
+                    .size_full()
+                    .bg(with_alpha(veil, overlay)),
+            )
+            .into_any_element()
     }
 
     fn save_config(&mut self) {
@@ -280,11 +369,6 @@ impl Render for AppView {
         let p = self.palette();
         let view = cx.entity();
         let is_home = self.page == Page::Home;
-        let home_background = if is_home {
-            self.home_background_path()
-        } else {
-            None
-        };
 
         let content = match self.page {
             Page::Home => self.render_home(&view, p),
@@ -294,34 +378,17 @@ impl Render for AppView {
             Page::Settings => self.render_settings(&view, p, cx),
         };
 
+        let custom_page_background = !is_home && self.custom_background.is_some();
         let titlebar = TitleBar::new()
             .when(is_home, |el| {
                 el.bg(rgba(0x00000000))
                     .border_color(rgba(0x00000000))
                     .text_color(rgb(0xFFFFFF))
             })
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(icon_tile(
-                        IconName::Sparkles,
-                        if is_home {
-                            rgba(0xFFFFFF2E)
-                        } else {
-                            p.accent_soft
-                        },
-                        if is_home { rgb(0xFFFFFF) } else { p.accent_bright },
-                        22.,
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if is_home { rgb(0xFFFFFF) } else { p.text })
-                            .child("茜特拉莉工具箱"),
-                    ),
-            );
+            .when(custom_page_background, |el| {
+                el.bg(rgba(0x00000000))
+                    .border_color(rgba(0x00000000))
+            });
 
         let mut root = v_flex()
             .size_full()
@@ -335,15 +402,15 @@ impl Render for AppView {
             .text_color(if is_home { rgb(0xFFFFFF) } else { p.text })
             .font(ui_font());
 
-        if let Some(path) = home_background {
-            root = root.child(
-                img(path)
-                    .absolute()
-                    .top(px(0.))
-                    .left(px(0.))
-                    .size_full()
-                    .object_fit(ObjectFit::Cover),
-            );
+        let custom_background = if is_home {
+            None
+        } else {
+            self.custom_background.clone()
+        };
+        if is_home {
+            root = root.child(self.render_home_background());
+        } else if let Some(image) = custom_background {
+            root = root.child(self.render_custom_page_background(image, p));
         }
 
         if !is_home {
@@ -355,7 +422,7 @@ impl Render for AppView {
                         .right(px(-180.))
                         .size(px(640.))
                         .rounded(px(999.))
-                        .bg(gradient(150., p.glow, rgba(0x8B5CF600)))
+                        .bg(gradient(150., p.glow, with_alpha(p.glow, 0.0)))
                         .child(div()),
                 )
                 .child(
@@ -365,7 +432,7 @@ impl Render for AppView {
                         .left(px(-220.))
                         .size(px(560.))
                         .rounded(px(999.))
-                        .bg(gradient(30., rgba(0x8B5CF600), p.glow))
+                        .bg(gradient(30., with_alpha(p.glow, 0.0), p.glow))
                         .child(div()),
                 );
         }
@@ -375,18 +442,23 @@ impl Render for AppView {
             .h_full()
             .min_w(px(0.))
             .min_h(px(0.))
-            .child(content)
-            .when(!is_home, |el| el.child(self.render_status_bar(p)));
-
-        let mut root = root
             .child(titlebar)
             .child(
-                h_flex()
+                v_flex()
                     .flex_1()
+                    .min_w(px(0.))
                     .min_h(px(0.))
-                    .child(self.render_sidebar(&view, p))
-                    .child(content_column),
-            );
+                    .child(content),
+            )
+            .when(!is_home, |el| el.child(self.render_status_bar(p)));
+
+        let mut root = root.child(
+            h_flex()
+                .flex_1()
+                .min_h(px(0.))
+                .child(self.render_sidebar(&view, p))
+                .child(content_column),
+        );
         if self.update_prompt {
             root = root.child(self.render_update_dialog(&view, p));
         }

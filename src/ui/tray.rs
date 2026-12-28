@@ -55,6 +55,13 @@ impl TrayHandle {
 impl Drop for TrayHandle {
     fn drop(&mut self) {
         unsafe {
+            let data = NOTIFYICONDATAW {
+                cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: self.hwnd,
+                uID: TRAY_ICON_ID,
+                ..Default::default()
+            };
+            Shell_NotifyIconW(NIM_DELETE, &data);
             PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
         }
     }

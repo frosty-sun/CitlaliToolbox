@@ -217,6 +217,36 @@ unsafe fn pick_inner(title: &str, owner_hwnd: isize) -> Option<PathBuf> {
     shell_item_path(&item)
 }
 
+/// 打开系统颜色选择对话框，返回 `0xRRGGBB` 格式的颜色；取消时返回 None。
+/// `owner_hwnd` 为父窗口句柄（0 表示无父窗口）。
+pub fn pick_color(initial_rgb: u32, owner_hwnd: isize) -> Option<u32> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        ChooseColorW, CC_ANYCOLOR, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW,
+    };
+
+    // COLORREF 为 0x00BBGGRR，与 0xRRGGBB 字节序相反。
+    let rgb_to_colorref = |rgb: u32| -> u32 {
+        ((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF)
+    };
+    let mut custom_colors = [0u32; 16];
+    let mut dialog = CHOOSECOLORW {
+        lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
+        hwndOwner: owner_hwnd as _,
+        hInstance: std::ptr::null_mut(),
+        rgbResult: rgb_to_colorref(initial_rgb),
+        lpCustColors: custom_colors.as_mut_ptr(),
+        Flags: CC_RGBINIT | CC_FULLOPEN | CC_ANYCOLOR,
+        lCustData: 0,
+        lpfnHook: None,
+        lpTemplateName: std::ptr::null(),
+    };
+    let picked = unsafe { ChooseColorW(&mut dialog) };
+    if picked == 0 {
+        return None;
+    }
+    Some(rgb_to_colorref(dialog.rgbResult))
+}
+
 /// 打开现代文件选择对话框：选择插件文件，或点击「选择当前文件夹」选择插件文件夹。
 /// `owner_hwnd` 为父窗口句柄（0 表示无父窗口）。
 pub fn pick_plugin_source(title: &str, owner_hwnd: isize) -> Option<PathBuf> {

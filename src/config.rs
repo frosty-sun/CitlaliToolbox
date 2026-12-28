@@ -14,8 +14,14 @@ pub struct AppConfig {
     pub game_path: String,
     pub data_dir: String,
     pub theme: String,
+    /// 自定义主题色（#RRGGBB）；为空或无效时使用内置主题色
+    pub theme_color: String,
     /// 左侧导航栏是否折叠为仅图标模式
     pub sidebar_collapsed: bool,
+    /// 非主页页面自定义背景图的本地缓存路径（为空表示使用默认渐变背景）
+    pub custom_background_image: String,
+    /// 自定义背景遮罩强度（百分比，0-90）
+    pub custom_background_overlay: u8,
     pub advanced_start_program: String,
     pub advanced_start_enabled: bool,
     pub delayed_on_game_launch: bool,
@@ -51,7 +57,10 @@ impl Default for AppConfig {
             game_path: String::new(),
             data_dir: String::new(),
             theme: "dark".to_owned(),
+            theme_color: String::new(),
             sidebar_collapsed: true,
+            custom_background_image: String::new(),
+            custom_background_overlay: crate::background::DEFAULT_OVERLAY,
             advanced_start_program: String::new(),
             advanced_start_enabled: false,
             delayed_on_game_launch: false,
