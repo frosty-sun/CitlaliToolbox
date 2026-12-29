@@ -219,6 +219,9 @@ impl AppView {
                 if this.sync_game_update_progress() {
                     changed = true;
                 }
+                if this.sync_update_progress() {
+                    changed = true;
+                }
                 if changed {
                     cx.notify();
                 }
