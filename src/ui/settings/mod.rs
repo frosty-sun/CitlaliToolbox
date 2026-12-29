@@ -180,6 +180,9 @@ impl AppView {
         let view_bg_overlay_inc = view.clone();
         let view_color_pick = view.clone();
         let view_color_reset = view.clone();
+        let view_close_minimize = view.clone();
+        let view_close_exit = view.clone();
+        let minimize_to_tray = self.config.minimize_to_tray;
         let dir_for_open = data_dir.clone();
         let has_custom_background = self.custom_background.is_some();
         let custom_overlay = self
@@ -586,14 +589,94 @@ impl AppView {
                     )
                     .child(
                         card(p)
-                            .child(title("系统托盘", p))
+                            .child(title("关闭窗口", p))
+                            .child(
+                                setting_row(p)
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(10.))
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .child(icon_tile(
+                                                IconName::WindowClose,
+                                                p.accent_soft,
+                                                p.accent_bright,
+                                                32.,
+                                            ))
+                                            .child(
+                                                v_flex()
+                                                    .gap(px(2.))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(14.))
+                                                            .text_color(p.text)
+                                                            .child("关闭窗口时"),
+                                                    )
+                                                    .child(muted_text(
+                                                        "点击主窗口关闭按钮时执行的操作；开启「关闭时询问」时每次都会先弹出选择框",
+                                                        p,
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .flex_shrink_0()
+                                            .child(
+                                                (if minimize_to_tray {
+                                                    Button::new("settings-close-minimize")
+                                                        .label("最小化到托盘")
+                                                        .icon(IconName::Minimize)
+                                                        .primary()
+                                                } else {
+                                                    Button::new("settings-close-minimize")
+                                                        .label("最小化到托盘")
+                                                        .icon(IconName::Minimize)
+                                                        .outline()
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    view_close_minimize.update(cx, |this, cx| {
+                                                        this.config.minimize_to_tray = true;
+                                                        this.save_config();
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                            )
+                                            .child(
+                                                (if minimize_to_tray {
+                                                    Button::new("settings-close-exit")
+                                                        .label("退出程序")
+                                                        .icon(IconName::CircleX)
+                                                        .outline()
+                                                } else {
+                                                    Button::new("settings-close-exit")
+                                                        .label("退出程序")
+                                                        .icon(IconName::CircleX)
+                                                        .primary()
+                                                })
+                                                .on_click(move |_, _, cx| {
+                                                    view_close_exit.update(cx, |this, cx| {
+                                                        this.config.minimize_to_tray = false;
+                                                        this.save_config();
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                            ),
+                                    ),
+                            )
                             .child(config_switch(
-                                "settings-minimize-to-tray",
-                                "关闭窗口时收进托盘",
-                                "托盘右键菜单提供启动游戏、显示主页面、设置与退出",
-                                self.config.minimize_to_tray,
+                                "settings-close-prompt",
+                                "关闭时询问",
+                                "关闭主窗口时弹出选项：最小化到托盘 / 退出程序，可勾选「不再提醒」",
+                                self.config.close_prompt,
                                 view,
-                                |config| &mut config.minimize_to_tray,
+                                |config| &mut config.close_prompt,
+                                p,
+                            ))
+                            .child(muted_text(
+                                "系统托盘右键菜单提供启动游戏、显示主页面、设置与退出。",
                                 p,
                             )),
                     )
