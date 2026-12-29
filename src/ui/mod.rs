@@ -15,6 +15,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::{h_flex, v_flex, Theme, ThemeMode, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -32,8 +35,25 @@ use self::launch::{LaunchState, PluginUpdateState};
 use self::settings::update::UpdateState;
 use self::sign::SignState;
 use self::theme::{gradient, palette, sync_component_theme, ui_font, with_alpha, Palette};
+use self::widgets::{icon, icon_tile, muted_text};
 
 mod tray;
+
+/// 主窗口关闭时用户可选择的操作。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseChoice {
+    Minimize,
+    Exit,
+}
+
+/// 点击关闭按钮时根据配置得出的处理方式。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseAction {
+    Allow,
+    Block,
+    Ask,
+    Minimize,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
@@ -68,6 +88,10 @@ pub struct AppView {
     tray: Option<tray::TrayHandle>,
     window_hwnd: isize,
     quitting: bool,
+    /// 关闭主窗口时弹出的选择框是否正在显示
+    close_prompt_open: bool,
+    /// 关闭选择框中「不再提醒」是否勾选
+    close_prompt_dont_ask: bool,
 }
 
 impl AppView {
@@ -143,6 +167,8 @@ impl AppView {
             tray: None,
             window_hwnd: hwnd_of(window).unwrap_or(0),
             quitting: false,
+            close_prompt_open: false,
+            close_prompt_dont_ask: false,
         };
 
         this.bind_launch_inputs(window, cx);
@@ -193,6 +219,9 @@ impl AppView {
                 if this.sync_game_update_progress() {
                     changed = true;
                 }
+                if this.sync_update_progress() {
+                    changed = true;
+                }
                 if changed {
                     cx.notify();
                 }
@@ -209,25 +238,250 @@ impl AppView {
     fn setup_tray_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
-            let minimize = weak
-                .read_with(cx, |this, _| this.config.minimize_to_tray && !this.quitting)
-                .unwrap_or(false);
-            if minimize {
-                hide_window(window);
-                let _ = weak.update(cx, |this, _cx| {
-                    this.home.window_visible = false;
-                    this.home.slide_changed_at = None;
-                    this.home.apply_video_playing();
-                });
-                false
-            } else {
-                true
+            let action = weak
+                .read_with(cx, |this, _| {
+                    if this.quitting {
+                        CloseAction::Allow
+                    } else if this.close_prompt_open {
+                        CloseAction::Block
+                    } else if this.config.close_prompt {
+                        CloseAction::Ask
+                    } else if this.config.minimize_to_tray {
+                        CloseAction::Minimize
+                    } else {
+                        CloseAction::Allow
+                    }
+                })
+                .unwrap_or(CloseAction::Allow);
+            match action {
+                CloseAction::Allow => true,
+                CloseAction::Block => false,
+                CloseAction::Minimize => {
+                    hide_window(window);
+                    let _ = weak.update(cx, |this, _cx| {
+                        this.home.window_visible = false;
+                        this.home.slide_changed_at = None;
+                        this.home.apply_video_playing();
+                    });
+                    false
+                }
+                CloseAction::Ask => {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.close_prompt_open = true;
+                        this.close_prompt_dont_ask = false;
+                        cx.notify();
+                    });
+                    false
+                }
             }
         });
         self.tray = tray::spawn(crate::assets::APP_ICON_ICO, crate::paths::APP_NAME);
         if let Some(tray) = &self.tray {
             let _ = tray;
         }
+    }
+
+    /// 把主窗口隐藏到系统托盘，保留托盘图标与后台进程。
+    fn minimize_to_tray(&mut self, window: &mut Window) {
+        hide_window(window);
+        self.home.window_visible = false;
+        self.home.slide_changed_at = None;
+        self.home.apply_video_playing();
+    }
+
+    /// 退出程序：移除托盘图标并结束消息循环。
+    fn quit_app(&mut self) {
+        self.quitting = true;
+        // 同步移除托盘图标并结束托盘线程，不依赖托盘线程后续处理消息。
+        self.tray = None;
+        // 直接在主线程投递 WM_QUIT，不依赖 GPUI 前景任务调度。
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::PostQuitMessage(0);
+        }
+        // 兜底：若 GPUI 退出/析构流程被阻塞，超时后强制结束进程并关闭窗口。
+        let _ = std::thread::Builder::new()
+            .name("citlali-quit-watchdog".to_owned())
+            .spawn(|| {
+                std::thread::sleep(Duration::from_secs(2));
+                std::process::exit(0);
+            });
+    }
+
+    /// 处理关闭选择框中的「最小化到托盘」/「退出程序」。
+    fn resolve_close_prompt(
+        &mut self,
+        choice: CloseChoice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_prompt_open = false;
+        if self.close_prompt_dont_ask {
+            self.config.close_prompt = false;
+            self.config.minimize_to_tray = choice == CloseChoice::Minimize;
+            self.save_config();
+        }
+        match choice {
+            CloseChoice::Minimize => {
+                self.minimize_to_tray(window);
+                cx.notify();
+            }
+            CloseChoice::Exit => self.quit_app(),
+        }
+    }
+
+    fn render_close_dialog(&self, view: &Entity<AppView>, p: Palette) -> AnyElement {
+        let view_minimize = view.clone();
+        let view_exit = view.clone();
+        let view_cancel = view.clone();
+        let view_dont_ask = view.clone();
+
+        let option_row = |id: &'static str,
+                          icon_name: IconName,
+                          icon_bg: Rgba,
+                          icon_fg: Rgba,
+                          heading: &'static str,
+                          desc: &'static str,
+                          choice: CloseChoice,
+                          target: Entity<AppView>| {
+            h_flex()
+                .id(id)
+                .w_full()
+                .items_center()
+                .gap(px(12.))
+                .p(px(12.))
+                .rounded(px(12.))
+                .bg(p.card_alt)
+                .border_1()
+                .border_color(p.border)
+                .cursor_pointer()
+                .hover(move |style| style.bg(p.card_hover).border_color(p.border_strong))
+                .child(icon_tile(icon_name, icon_bg, icon_fg, 36.))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text)
+                                .child(heading),
+                        )
+                        .child(div().text_size(px(11.5)).text_color(p.muted).child(desc)),
+                )
+                .child(icon(IconName::ArrowRight, 16., p.muted))
+                .on_click(move |_, window, cx| {
+                    target.update(cx, |this, cx| this.resolve_close_prompt(choice, window, cx));
+                })
+        };
+
+        h_flex()
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .size_full()
+            .occlude()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x0A0714A6))
+            .child(
+                v_flex()
+                    .w(px(430.))
+                    .p(px(22.))
+                    .gap(px(14.))
+                    .rounded(px(18.))
+                    .bg(p.card)
+                    .border_1()
+                    .border_color(p.border_strong)
+                    .shadow(vec![
+                        BoxShadow::new(px(0.), px(18.), p.shadow.into()).blur_radius(px(40.))
+                    ])
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(icon_tile(
+                                IconName::Info,
+                                p.accent_soft,
+                                p.accent_bright,
+                                44.,
+                            ))
+                            .child(
+                                v_flex()
+                                    .gap(px(3.))
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .child(
+                                        div()
+                                            .text_size(px(16.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
+                                            .child("关闭窗口"),
+                                    )
+                                    .child(muted_text(
+                                        "请选择关闭主窗口时要执行的操作。",
+                                        p,
+                                    )),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .gap(px(8.))
+                            .child(option_row(
+                                "close-dialog-minimize",
+                                IconName::Minimize,
+                                p.accent_soft,
+                                p.accent_bright,
+                                "最小化到托盘",
+                                "隐藏主窗口，程序继续在系统托盘中运行",
+                                CloseChoice::Minimize,
+                                view_minimize,
+                            ))
+                            .child(option_row(
+                                "close-dialog-exit",
+                                IconName::CircleX,
+                                p.orange_soft,
+                                p.orange,
+                                "退出程序",
+                                "完全退出茜特拉莉工具箱并移除托盘图标",
+                                CloseChoice::Exit,
+                                view_exit,
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                Checkbox::new("close-dialog-dont-ask")
+                                    .label("不再提醒（可在设置中修改）")
+                                    .checked(self.close_prompt_dont_ask)
+                                    .on_click(move |checked, _, cx| {
+                                        let checked = *checked;
+                                        view_dont_ask.update(cx, |this, cx| {
+                                            this.close_prompt_dont_ask = checked;
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new("close-dialog-cancel")
+                                    .label("取消")
+                                    .ghost()
+                                    .on_click(move |_, _, cx| {
+                                        view_cancel.update(cx, |this, cx| {
+                                            this.close_prompt_open = false;
+                                            cx.notify();
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn handle_tray_events(&mut self, cx: &mut Context<Self>) {
@@ -259,20 +513,7 @@ impl AppView {
                     cx.notify();
                 }
                 tray::TrayEvent::Quit => {
-                    self.quitting = true;
-                    // 同步移除托盘图标并结束托盘线程，不依赖托盘线程后续处理消息。
-                    self.tray = None;
-                    // 直接在主线程投递 WM_QUIT，不依赖 GPUI 前景任务调度。
-                    unsafe {
-                        windows_sys::Win32::UI::WindowsAndMessaging::PostQuitMessage(0);
-                    }
-                    // 兜底：若 GPUI 退出/析构流程被阻塞，超时后强制结束进程并关闭窗口。
-                    let _ = std::thread::Builder::new()
-                        .name("citlali-quit-watchdog".to_owned())
-                        .spawn(|| {
-                            std::thread::sleep(Duration::from_secs(2));
-                            std::process::exit(0);
-                        });
+                    self.quit_app();
                     return;
                 }
             }
@@ -461,6 +702,9 @@ impl Render for AppView {
         );
         if self.update_prompt {
             root = root.child(self.render_update_dialog(&view, p));
+        }
+        if self.close_prompt_open {
+            root = root.child(self.render_close_dialog(&view, p));
         }
         root.into_any_element()
     }

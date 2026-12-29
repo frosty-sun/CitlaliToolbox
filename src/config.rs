@@ -41,8 +41,10 @@ pub struct AppConfig {
     pub sign_in_last_failure: HashMap<String, i64>,
     /// 停留在实时便笺页面时自动定时刷新
     pub daily_note_auto_refresh: bool,
-    /// 关闭主窗口时收进系统托盘而不是退出
+    /// 关闭主窗口时的默认操作：true 最小化到托盘，false 退出程序（未启用询问时生效）
     pub minimize_to_tray: bool,
+    /// 关闭主窗口时弹出选项（最小化到托盘 / 退出程序）；勾选「不再提醒」后为 false
+    pub close_prompt: bool,
     /// 安装游戏目标目录
     pub install_dir: String,
     /// 安装游戏使用的区服方案 ID
@@ -75,6 +77,7 @@ impl Default for AppConfig {
             sign_in_last_failure: HashMap::new(),
             daily_note_auto_refresh: true,
             minimize_to_tray: true,
+            close_prompt: true,
             install_dir: String::new(),
             install_scheme: "cn-official".to_owned(),
             install_language: "zh-cn".to_owned(),
